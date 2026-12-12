@@ -75,9 +75,9 @@ namespace ArcadeAI {
         learningRate = Math.max(0.001, Math.min(1, rate))
     }
 
-    function forward(input: number): number[][] {
-        let activations: number[][] = []
-        activations.push(input as any)
+    function forward(input: number[]): number[][] {
+    let activations: number[][] = []
+    activations.push(input)
 
         for (let l = 0; l < weights.length; l++) {
             let previous = activations[l]
