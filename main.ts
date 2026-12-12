@@ -11,13 +11,7 @@ namespace ArcadeAI {
     let learningRate = 0.1
     let networkReady = false
 
-    let saveEnabled = false
-    let saveMode = AutoSaveMode.EveryInterval
-    let saveInterval = 10
-    let elapsedSeconds = 0
-    let dirty = false
-    let storageKey = "ArcadeAI.Network"
-
+    // MINI-BATCHES
     let batchSize = 8
     let batchCount = 0
     let batchLossTotal = 0
@@ -25,22 +19,47 @@ namespace ArcadeAI {
     let batchWeights: number[][][] = []
     let batchBiases: number[][] = []
 
+    // WORKSPACES
     let activationBuffers: number[][] = []
     let deltaBuffers: number[][] = []
 
+    // GRADUAL TRAINING
+    let gradualActive = false
+    let gradualInput = ""
+    let gradualTarget = ""
+    let gradualRemaining = 0
+    let gradualCompleted = 0
+    let gradualPerUpdate = 4
+
+    // GRAPH AND METRICS
+    let lossHistory: number[] = []
+    let accuracyHistory: number[] = []
+    let totalTrainingSamples = 0
+    let totalCorrect = 0
+    let currentAccuracy = 0
+    let graphVisible = false
+    let graphSprite: Sprite = null
+    let graphKind = SpriteKind.create()
+    let graphCounter = 0
+
+    // EXPERIENCE REPLAY
     let replayInputs: string[] = []
     let replayTargets: string[] = []
     let replayCapacity = 100
 
+    // REINFORCEMENT LEARNING
     let qStates: string[] = []
     let qValues: number[][] = []
 
-    // GRADUAL TRAINING
-    let gradualInput = ""
-    let gradualTarget = ""
-    let gradualRemaining = 0
-    let gradualPerUpdate = 4
-    let gradualActive = false
+    // AUTO SAVE
+    let saveEnabled = false
+    let saveMode = AutoSaveMode.EveryInterval
+    let saveInterval = 10
+    let elapsedSeconds = 0
+    let dirty = false
+    let storageKey = "ArcadeAI.Network"
+
+    // HELPERS
 
     function sigmoid(x: number): number {
         if (x < -20) x = -20
@@ -71,7 +90,6 @@ namespace ArcadeAI {
 
     function markChanged(): void {
         dirty = true
-
         if (saveEnabled &&
             saveMode == AutoSaveMode.EveryLearningUpdate) {
             saveAI()
@@ -90,11 +108,7 @@ namespace ArcadeAI {
 
         for (let i = 0; i < parts.length; i++) {
             let amount = parseInt(parts[i])
-
-            if (isNaN(amount) || amount < 1 || amount > 128) {
-                return
-            }
-
+            if (isNaN(amount) || amount < 1 || amount > 128) return
             newLayers.push(amount)
         }
 
@@ -133,18 +147,18 @@ namespace ArcadeAI {
         learningRate = Math.max(0.001, Math.min(1, rate))
     }
 
-    // WORKSPACES
+    // FORWARD PROPAGATION
+    // Hidden layers: ReLU
+    // Output layer: sigmoid
 
     function buildWorkspaces(): void {
         activationBuffers = []
         deltaBuffers = []
 
         let inputBuffer: number[] = []
-
         for (let i = 0; i < layers[0]; i++) {
             inputBuffer.push(0)
         }
-
         activationBuffers.push(inputBuffer)
 
         for (let l = 1; l < layers.length; l++) {
@@ -161,14 +175,9 @@ namespace ArcadeAI {
         }
     }
 
-    // FORWARD PROPAGATION
-    // Hidden layers use ReLU.
-    // Output layer uses sigmoid.
-
     function forward(input: number[]): number[][] {
         activationBuffers[0] = input
-
-        let finalLayer = weights.length - 1
+        let lastLayer = weights.length - 1
 
         for (let l = 0; l < weights.length; l++) {
             let previous = activationBuffers[l]
@@ -182,7 +191,7 @@ namespace ArcadeAI {
                     sum += row[p] * previous[p]
                 }
 
-                if (l == finalLayer) {
+                if (l == lastLayer) {
                     current[n] = sigmoid(sum)
                 } else {
                     current[n] = relu(sum)
@@ -225,6 +234,87 @@ namespace ArcadeAI {
         return best
     }
 
+    // METRICS
+
+    function recordMetrics(
+        loss: number,
+        output: number[],
+        expected: number[]
+    ): void {
+        let correct = false
+
+        if (output.length == 1) {
+            correct = (output[0] >= 0.5) ==
+                (expected[0] >= 0.5)
+        } else {
+            let predicted = 0
+            let actual = 0
+
+            for (let i = 1; i < output.length; i++) {
+                if (output[i] > output[predicted]) predicted = i
+                if (expected[i] > expected[actual]) actual = i
+            }
+
+            correct = predicted == actual
+        }
+
+        totalTrainingSamples++
+        if (correct) totalCorrect++
+
+        currentAccuracy =
+            totalCorrect / totalTrainingSamples * 100
+
+        lossHistory.push(loss)
+        accuracyHistory.push(currentAccuracy)
+
+        if (lossHistory.length > 40) lossHistory.shift()
+        if (accuracyHistory.length > 40) accuracyHistory.shift()
+
+        graphCounter++
+
+        if (graphVisible && graphCounter >= 2) {
+            graphCounter = 0
+            drawTrainingGraph()
+        }
+    }
+
+    //% block="AI current accuracy percent"
+    export function getAccuracy(): number {
+        return currentAccuracy
+    }
+
+    //% block="AI total training samples"
+    export function getTrainingSamples(): number {
+        return totalTrainingSamples
+    }
+
+    //% block="AI loss history"
+    export function getLossHistory(): string {
+        return lossHistory.join(",")
+    }
+
+    //% block="AI accuracy history"
+    export function getAccuracyHistory(): string {
+        return accuracyHistory.join(",")
+    }
+
+    //% block="reset AI graph history"
+    export function resetGraphHistory(): void {
+        lossHistory = []
+        accuracyHistory = []
+        totalTrainingSamples = 0
+        totalCorrect = 0
+        currentAccuracy = 0
+        graphCounter = 0
+
+        if (graphVisible) drawTrainingGraph()
+    }
+
+    //% block="AI average loss"
+    export function getLoss(): number {
+        return lastLoss
+    }
+
     // GRADIENT CALCULATION
 
     function calculateGradients(
@@ -263,14 +353,17 @@ namespace ArcadeAI {
                 }
 
                 let output = activations[l + 1][n]
-
-                if (output > 0) {
-                    deltas[l][n] = error
-                } else {
-                    deltas[l][n] = 0
-                }
+                deltas[l][n] = output > 0 ? error : 0
             }
         }
+
+        // Record metrics before the weights change.
+
+        recordMetrics(
+            loss,
+            activations[last + 1],
+            expected
+        )
 
         // Accumulate gradients.
 
@@ -326,7 +419,7 @@ namespace ArcadeAI {
         return result
     }
 
-    // RESET MINI-BATCH
+    // MINI-BATCH RESET
 
     function resetBatch(): void {
         let rebuild = batchWeights.length != weights.length ||
@@ -461,11 +554,6 @@ namespace ArcadeAI {
         return true
     }
 
-    //% block="AI current loss"
-    export function getLoss(): number {
-        return lastLoss
-    }
-
     //% block="AI pending batch examples"
     export function getBatchCount(): number {
         return batchCount
@@ -501,7 +589,7 @@ namespace ArcadeAI {
         gradualRemaining = Math.max(
             0, Math.min(100000, Math.floor(amount))
         )
-
+        gradualCompleted = 0
         gradualActive = gradualRemaining > 0
     }
 
@@ -513,6 +601,11 @@ namespace ArcadeAI {
     //% block="AI gradual training remaining"
     export function gradualRemainingCount(): number {
         return gradualRemaining
+    }
+
+    //% block="AI gradual training completed"
+    export function gradualCompletedCount(): number {
+        return gradualCompleted
     }
 
     //% block="stop AI gradual training"
@@ -622,7 +715,6 @@ namespace ArcadeAI {
             if (replayInputs.length == 0) return
 
             let index = randint(0, replayInputs.length - 1)
-
             trainBatchExample(
                 replayInputs[index],
                 replayTargets[index]
@@ -643,7 +735,6 @@ namespace ArcadeAI {
         }
 
         qStates.push(state)
-
         let values: number[] = []
 
         for (let i = 0; i < actions; i++) {
@@ -664,7 +755,6 @@ namespace ArcadeAI {
         epsilon = Math.max(0, Math.min(1, epsilon))
 
         let index = getStateIndex(state, actions)
-
         if (qValues[index].length != actions) return 0
 
         if (Math.random() < epsilon) {
@@ -692,7 +782,6 @@ namespace ArcadeAI {
         gamma: number
     ): void {
         let actions = 4
-
         let current = getStateIndex(state, actions)
         let next = getStateIndex(nextState, actions)
 
@@ -716,7 +805,87 @@ namespace ArcadeAI {
             (reward + gamma * bestNext - oldValue)
     }
 
-    // AUTOMATIC SAVING
+    // IN-GAME GRAPH
+
+    //% block="show AI training graph"
+    export function showTrainingGraph(): void {
+        graphVisible = true
+
+        if (!graphSprite) {
+            let graph = image.create(78, 48)
+            graphSprite = sprites.create(graph, graphKind)
+            graphSprite.setPosition(43, 27)
+            graphSprite.z = 100
+            graphSprite.setFlag(SpriteFlag.StayInScreen, true)
+        }
+
+        drawTrainingGraph()
+    }
+
+    //% block="hide AI training graph"
+    export function hideTrainingGraph(): void {
+        graphVisible = false
+
+        if (graphSprite) {
+            graphSprite.destroy()
+            graphSprite = null
+        }
+    }
+
+    function drawTrainingGraph(): void {
+        if (!graphVisible || !graphSprite) return
+
+        let graph = image.create(78, 48)
+        graph.fill(1)
+        graph.drawRect(0, 0, 78, 48, 15)
+
+        graph.print("L", 2, 2, 2)
+        graph.print("A", 2, 13, 7)
+
+        graph.drawLine(12, 12, 75, 12, 13)
+        graph.drawLine(12, 24, 75, 24, 13)
+        graph.drawLine(12, 36, 75, 36, 13)
+
+        let count = lossHistory.length
+
+        if (count > 1) {
+            for (let i = 1; i < count; i++) {
+                let x1 = 12 + (i - 1) * 61 / (count - 1)
+                let x2 = 12 + i * 61 / (count - 1)
+
+                let loss1 = Math.max(0, Math.min(1, lossHistory[i - 1]))
+                let loss2 = Math.max(0, Math.min(1, lossHistory[i]))
+
+                let accuracy1 = Math.max(
+                    0, Math.min(100, accuracyHistory[i - 1])
+                ) / 100
+
+                let accuracy2 = Math.max(
+                    0, Math.min(100, accuracyHistory[i])
+                ) / 100
+
+                graph.drawLine(
+                    x1,
+                    36 - Math.round(loss1 * 24),
+                    x2,
+                    36 - Math.round(loss2 * 24),
+                    2
+                )
+
+                graph.drawLine(
+                    x1,
+                    36 - Math.round(accuracy1 * 24),
+                    x2,
+                    36 - Math.round(accuracy2 * 24),
+                    7
+                )
+            }
+        }
+
+        graphSprite.setImage(graph)
+    }
+
+    // AUTO SAVE SETTINGS
 
     //% block="enable AI auto save mode $mode interval $seconds seconds"
     export function enableAutoSave(
@@ -738,6 +907,8 @@ namespace ArcadeAI {
     export function setStorageKey(key: string): void {
         storageKey = key
     }
+
+    // SAVE NETWORK
 
     //% block="save AI now"
     export function saveAI(): boolean {
@@ -763,19 +934,18 @@ namespace ArcadeAI {
         return true
     }
 
+    // LOAD NETWORK
+
     //% block="load saved AI"
     export function loadAI(): boolean {
         let data = settings.readString(storageKey)
-
         if (!data || data.length < 10) return false
 
         let sections = data.split("|")
-
         if (sections.length != 3) return false
         if (sections[0] != "ARCADEAI2") return false
 
         let newLayers = parseValues(sections[1])
-
         if (newLayers.length < 2 || newLayers.length > 6) return false
 
         for (let i = 0; i < newLayers.length; i++) {
@@ -796,7 +966,6 @@ namespace ArcadeAI {
 
                 let bias = parseFloat(values[position++])
                 if (isNaN(bias)) return false
-
                 layerBiases.push(bias)
 
                 let row: number[] = []
@@ -806,7 +975,6 @@ namespace ArcadeAI {
 
                     let weight = parseFloat(values[position++])
                     if (isNaN(weight)) return false
-
                     row.push(weight)
                 }
 
@@ -820,12 +988,11 @@ namespace ArcadeAI {
         layers = newLayers
         weights = newWeights
         biases = newBiases
-
         networkReady = true
         dirty = false
+
         buildWorkspaces()
         resetBatch()
-
         return true
     }
 
@@ -854,9 +1021,10 @@ namespace ArcadeAI {
         return layers[layers.length - 1]
     }
 
-    // GRADUAL TRAINING TIMER
+    // GRADUAL TRAINING UPDATE
+    // Runs a small amount of work every 20 milliseconds.
 
-    game.onUpdateInterval(1, function () {
+    game.onUpdateInterval(20, function () {
         if (!gradualActive || !networkReady) return
 
         let work = Math.min(gradualPerUpdate, gradualRemaining)
@@ -864,6 +1032,7 @@ namespace ArcadeAI {
         for (let i = 0; i < work; i++) {
             trainBatchExample(gradualInput, gradualTarget)
             gradualRemaining--
+            gradualCompleted++
         }
 
         if (gradualRemaining <= 0) {
