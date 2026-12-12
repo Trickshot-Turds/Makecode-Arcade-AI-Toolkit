@@ -1,0 +1,16 @@
+
+{
+    "name": "arcade-ai-toolkit",
+    "version": "1.0.0",
+    "description": "A configurable neural network toolkit with automatic saving for MakeCode Arcade",
+    "dependencies": {
+        "device": "*"
+    },
+    "files": [
+        "main.ts"
+    ],
+    "supportedTargets": [
+        "arcade"
+    ],
+    "preferredEditor": "tsprj"
+}
