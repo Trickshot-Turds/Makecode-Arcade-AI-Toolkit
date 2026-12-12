@@ -1,8 +1,17 @@
 
+// ArcadeAI Optimizers + Validation/Test Edition
+
 namespace ArcadeAI {
     export enum AutoSaveMode {
         EveryLearningUpdate,
         EveryInterval
+    }
+
+    export enum Optimizer {
+        SGD,
+        Momentum,
+        Adam,
+        RMSProp
     }
 
     let layers: number[] = []
@@ -11,7 +20,6 @@ namespace ArcadeAI {
     let learningRate = 0.1
     let networkReady = false
 
-    // AUTO SAVE
     let saveEnabled = false
     let saveMode = AutoSaveMode.EveryInterval
     let saveInterval = 10
@@ -19,7 +27,6 @@ namespace ArcadeAI {
     let dirty = false
     let storageKey = "ArcadeAI.Network"
 
-    // MINI BATCHES
     let batchSize = 8
     let batchCount = 0
     let batchLossTotal = 0
@@ -27,20 +34,49 @@ namespace ArcadeAI {
     let batchWeights: number[][][] = []
     let batchBiases: number[][] = []
 
-    // Reused scratch buffers
+    let optimizer = Optimizer.Adam
+    let momentum = 0.85
+    let beta1 = 0.9
+    let beta2 = 0.999
+    let optimizerEpsilon = 0.000001
+    let gradientClip = 1
+    let optimizerStepCount = 0
+    let firstWeights: number[][][] = []
+    let secondWeights: number[][][] = []
+    let firstBiases: number[][] = []
+    let secondBiases: number[][] = []
+    let lastGradientMagnitude = 0
+    let optimizerFirstResult = 0
+    let optimizerSecondResult = 0
+    let optimizerUpdateResult = 0
+
+    let bestWeights: number[][][] = []
+    let bestBiases: number[][] = []
+    let bestScore = 999999999
+    let bestModelReady = false
+
+    // Separate datasets
+    let trainingInputs: string[] = []
+    let trainingTargets: string[] = []
+    let validationInputs: string[] = []
+    let validationTargets: string[] = []
+    let testInputs: string[] = []
+    let testTargets: string[] = []
+
+    let validationLoss = -1
+    let validationAccuracy = -1
+    let testLoss = -1
+    let testAccuracy = -1
+
     let activationBuffers: number[][] = []
     let deltaBuffers: number[][] = []
 
-    // EXPERIENCE REPLAY
     let replayInputs: string[] = []
     let replayTargets: string[] = []
     let replayCapacity = 100
 
-    // REINFORCEMENT LEARNING
     let qStates: string[] = []
     let qValues: number[][] = []
-
-    // BASIC HELPERS
 
     function sigmoid(x: number): number {
         if (x < -20) x = -20
@@ -120,13 +156,412 @@ namespace ArcadeAI {
         networkReady = true
         buildWorkspaces()
         resetBatch()
+        resetOptimizerState()
+        clearBestWeights()
+        clearDatasets()
         dirty = true
     }
+
+    // OPTIMIZER SETTINGS
 
     //% block="set AI learning rate $rate"
     //% rate.defl=0.1
     export function setLearningRate(rate: number): void {
-        learningRate = Math.max(0.001, Math.min(1, rate))
+        learningRate = Math.max(0.00001, Math.min(1, rate))
+    }
+
+    //% block="set AI optimizer $method"
+    //% method.defl=2
+    export function setOptimizer(method: number): void {
+        if (method <= 0) optimizer = Optimizer.SGD
+        else if (method == 1) optimizer = Optimizer.Momentum
+        else if (method == 2) optimizer = Optimizer.Adam
+        else optimizer = Optimizer.RMSProp
+
+        resetOptimizerState()
+    }
+
+    //% block="set AI momentum $value"
+    //% value.defl=0.85
+    export function setMomentum(value: number): void {
+        momentum = Math.max(0, Math.min(0.99, value))
+    }
+
+    //% block="set AI Adam beta one $value"
+    //% value.defl=0.9
+    export function setBeta1(value: number): void {
+        beta1 = Math.max(0.5, Math.min(0.9999, value))
+    }
+
+    //% block="set AI Adam beta two $value"
+    //% value.defl=0.999
+    export function setBeta2(value: number): void {
+        beta2 = Math.max(0.5, Math.min(0.99999, value))
+    }
+
+    //% block="set AI optimizer epsilon $value"
+    //% value.defl=0.000001
+    export function setOptimizerEpsilon(value: number): void {
+        optimizerEpsilon = Math.max(0.000000001, value)
+    }
+
+    //% block="set AI gradient clip $value"
+    //% value.defl=1
+    export function setGradientClip(value: number): void {
+        gradientClip = Math.max(0, value)
+    }
+
+    function resetOptimizerState(): void {
+        if (!networkReady) return
+
+        firstWeights = makeGradientWeights()
+        secondWeights = makeGradientWeights()
+        firstBiases = makeGradientBiases()
+        secondBiases = makeGradientBiases()
+        optimizerStepCount = 0
+    }
+
+    // BEST WEIGHTS
+
+    function clearBestWeights(): void {
+        bestWeights = []
+        bestBiases = []
+        bestScore = 999999999
+        bestModelReady = false
+    }
+
+    function copyWeights(source: number[][][]): number[][][] {
+        let result: number[][][] = []
+
+        for (let l = 0; l < source.length; l++) {
+            let rows: number[][] = []
+
+            for (let n = 0; n < source[l].length; n++) {
+                let row: number[] = []
+
+                for (let p = 0; p < source[l][n].length; p++) {
+                    row.push(source[l][n][p])
+                }
+
+                rows.push(row)
+            }
+
+            result.push(rows)
+        }
+
+        return result
+    }
+
+    function copyBiases(source: number[][]): number[][] {
+        let result: number[][] = []
+
+        for (let l = 0; l < source.length; l++) {
+            let row: number[] = []
+
+            for (let n = 0; n < source[l].length; n++) {
+                row.push(source[l][n])
+            }
+
+            result.push(row)
+        }
+
+        return result
+    }
+
+    // Lower score is better.
+    // Validation loss should be used as the score.
+
+    //% block="AI consider best weights with score $score"
+    export function considerBestWeights(score: number): boolean {
+        if (!networkReady || isNaN(score) || score < 0 ||
+            score >= bestScore) return false
+
+        bestWeights = copyWeights(weights)
+        bestBiases = copyBiases(biases)
+        bestScore = score
+        bestModelReady = true
+
+        return true
+    }
+
+    //% block="AI restore best weights"
+    export function restoreBestWeights(): boolean {
+        if (!networkReady || !bestModelReady) return false
+
+        weights = copyWeights(bestWeights)
+        biases = copyBiases(bestBiases)
+
+        resetBatch()
+        resetOptimizerState()
+        markChanged()
+
+        return true
+    }
+
+    //% block="AI best score"
+    export function getBestScore(): number {
+        return bestScore
+    }
+
+    //% block="AI has best weights"
+    export function hasBestWeights(): boolean {
+        return bestModelReady
+    }
+
+    //% block="AI last gradient magnitude"
+    export function getGradientMagnitude(): number {
+        return lastGradientMagnitude
+    }
+
+    // DATASET MANAGEMENT
+
+    function clearDatasets(): void {
+        trainingInputs = []
+        trainingTargets = []
+        validationInputs = []
+        validationTargets = []
+        testInputs = []
+        testTargets = []
+
+        validationLoss = -1
+        validationAccuracy = -1
+        testLoss = -1
+        testAccuracy = -1
+    }
+
+    function addDatasetExample(
+        inputs: string[],
+        targets: string[],
+        input: string,
+        target: string
+    ): boolean {
+        if (!networkReady) return false
+
+        let x = parseValues(input)
+        let y = parseValues(target)
+
+        if (x.length != layers[0]) return false
+        if (y.length != layers[layers.length - 1]) return false
+        if (inputs.length >= 2000) return false
+
+        inputs.push(input)
+        targets.push(target)
+
+        return true
+    }
+
+    //% block="AI add training example inputs $input target $target"
+    export function addTrainingExample(
+        input: string,
+        target: string
+    ): boolean {
+        return addDatasetExample(
+            trainingInputs, trainingTargets, input, target
+        )
+    }
+
+    //% block="AI add validation example inputs $input target $target"
+    export function addValidationExample(
+        input: string,
+        target: string
+    ): boolean {
+        return addDatasetExample(
+            validationInputs, validationTargets, input, target
+        )
+    }
+
+    //% block="AI add test example inputs $input target $target"
+    export function addTestExample(
+        input: string,
+        target: string
+    ): boolean {
+        return addDatasetExample(
+            testInputs, testTargets, input, target
+        )
+    }
+
+    //% block="AI clear all datasets"
+    export function clearAllDatasets(): void {
+        clearDatasets()
+    }
+
+    //% block="AI training example count"
+    export function trainingExampleCount(): number {
+        return trainingInputs.length
+    }
+
+    //% block="AI validation example count"
+    export function validationExampleCount(): number {
+        return validationInputs.length
+    }
+
+    //% block="AI test example count"
+    export function testExampleCount(): number {
+        return testInputs.length
+    }
+
+    // TRAINING DATASET EPOCH
+
+    //% block="AI train one dataset epoch"
+    export function trainDatasetEpoch(): boolean {
+        if (!networkReady || trainingInputs.length == 0) return false
+
+        let order: number[] = []
+
+        for (let i = 0; i < trainingInputs.length; i++) {
+            order.push(i)
+        }
+
+        // Shuffle training examples.
+        for (let i = order.length - 1; i > 0; i--) {
+            let j = Math.randomRange(0, i)
+            let temp = order[i]
+            order[i] = order[j]
+            order[j] = temp
+        }
+
+        for (let i = 0; i < order.length; i++) {
+            let index = order[i]
+
+            trainBatchExample(
+                trainingInputs[index],
+                trainingTargets[index]
+            )
+        }
+
+        flushBatch()
+        return true
+    }
+
+    // EVALUATION
+
+    function evaluateDataset(
+        inputs: string[],
+        targets: string[]
+    ): number {
+        if (!networkReady || inputs.length == 0) return -1
+
+        let totalLoss = 0
+        let valid = 0
+
+        for (let i = 0; i < inputs.length; i++) {
+            let x = parseValues(inputs[i])
+            let y = parseValues(targets[i])
+
+            if (x.length != layers[0] ||
+                y.length != layers[layers.length - 1]) {
+                continue
+            }
+
+            let result = forward(x)
+            let output = result[result.length - 1]
+
+            for (let n = 0; n < output.length; n++) {
+                let error = y[n] - output[n]
+                totalLoss += error * error / output.length
+            }
+
+            valid++
+        }
+
+        if (valid == 0) return -1
+
+        return totalLoss / valid
+    }
+
+    function datasetAccuracy(
+        inputs: string[],
+        targets: string[]
+    ): number {
+        if (!networkReady || inputs.length == 0) return -1
+
+        let correct = 0
+        let valid = 0
+
+        for (let i = 0; i < inputs.length; i++) {
+            let x = parseValues(inputs[i])
+            let y = parseValues(targets[i])
+
+            if (x.length != layers[0] ||
+                y.length != layers[layers.length - 1]) {
+                continue
+            }
+
+            let result = forward(x)
+            let output = result[result.length - 1]
+
+            let predicted = 0
+            let expected = 0
+
+            for (let n = 1; n < output.length; n++) {
+                if (output[n] > output[predicted]) predicted = n
+            }
+
+            for (let n = 1; n < y.length; n++) {
+                if (y[n] > y[expected]) expected = n
+            }
+
+            if (predicted == expected) correct++
+            valid++
+        }
+
+        if (valid == 0) return -1
+
+        return correct / valid
+    }
+
+    // Validation evaluation automatically tracks best weights.
+    // It does not train the network.
+
+    //% block="AI evaluate validation dataset"
+    export function evaluateValidation(): number {
+        validationLoss = evaluateDataset(
+            validationInputs, validationTargets
+        )
+
+        validationAccuracy = datasetAccuracy(
+            validationInputs, validationTargets
+        )
+
+        if (validationLoss >= 0) {
+            considerBestWeights(validationLoss)
+        }
+
+        return validationLoss
+    }
+
+    // Test evaluation never updates best weights.
+    // It never trains the network.
+
+    //% block="AI evaluate test dataset"
+    export function evaluateTest(): number {
+        testLoss = evaluateDataset(testInputs, testTargets)
+
+        testAccuracy = datasetAccuracy(
+            testInputs, testTargets
+        )
+
+        return testLoss
+    }
+
+    //% block="AI validation loss"
+    export function getValidationLoss(): number {
+        return validationLoss
+    }
+
+    //% block="AI validation accuracy"
+    export function getValidationAccuracy(): number {
+        return validationAccuracy
+    }
+
+    //% block="AI test loss"
+    export function getTestLoss(): number {
+        return testLoss
+    }
+
+    //% block="AI test accuracy"
+    export function getTestAccuracy(): number {
+        return testAccuracy
     }
 
     // FORWARD PROPAGATION
@@ -136,7 +571,11 @@ namespace ArcadeAI {
         deltaBuffers = []
 
         let inputBuffer: number[] = []
-        for (let i = 0; i < layers[0]; i++) inputBuffer.push(0)
+
+        for (let i = 0; i < layers[0]; i++) {
+            inputBuffer.push(0)
+        }
+
         activationBuffers.push(inputBuffer)
 
         for (let l = 1; l < layers.length; l++) {
@@ -195,6 +634,7 @@ namespace ArcadeAI {
         if (!networkReady) return -1
 
         let values = parseValues(input)
+
         if (values.length != layers[0]) return -1
 
         let output = forward(values)
@@ -234,7 +674,6 @@ namespace ArcadeAI {
 
         loss = loss / expected.length
 
-        // Hidden-layer backpropagation
         for (let l = last - 1; l >= 0; l--) {
             for (let n = 0; n < layers[l + 1]; n++) {
                 let error = 0
@@ -251,7 +690,6 @@ namespace ArcadeAI {
             }
         }
 
-        // Accumulate gradients
         for (let l = 0; l < weights.length; l++) {
             for (let n = 0; n < weights[l].length; n++) {
                 gradientBiases[l][n] += deltas[l][n]
@@ -304,6 +742,117 @@ namespace ArcadeAI {
         return result
     }
 
+    // OPTIMIZER ENGINE
+
+    function applyOptimizerStep(count: number): void {
+        if (firstWeights.length != weights.length) {
+            resetOptimizerState()
+        }
+
+        optimizerStepCount++
+
+        let squaredTotal = 0
+        let parameterCount = 0
+
+        for (let l = 0; l < weights.length; l++) {
+            for (let n = 0; n < weights[l].length; n++) {
+                let g = batchBiases[l][n] / count
+
+                if (gradientClip > 0) {
+                    g = Math.max(
+                        -gradientClip,
+                        Math.min(gradientClip, g)
+                    )
+                }
+
+                squaredTotal += g * g
+                parameterCount++
+
+                optimizerUpdate(
+                    g, firstBiases[l][n], secondBiases[l][n]
+                )
+
+                firstBiases[l][n] = optimizerFirstResult
+                secondBiases[l][n] = optimizerSecondResult
+                biases[l][n] += learningRate * optimizerUpdateResult
+
+                for (let p = 0; p < weights[l][n].length; p++) {
+                    g = batchWeights[l][n][p] / count
+
+                    if (gradientClip > 0) {
+                        g = Math.max(
+                            -gradientClip,
+                            Math.min(gradientClip, g)
+                        )
+                    }
+
+                    squaredTotal += g * g
+                    parameterCount++
+
+                    optimizerUpdate(
+                        g,
+                        firstWeights[l][n][p],
+                        secondWeights[l][n][p]
+                    )
+
+                    firstWeights[l][n][p] = optimizerFirstResult
+                    secondWeights[l][n][p] = optimizerSecondResult
+                    weights[l][n][p] += learningRate * optimizerUpdateResult
+                }
+            }
+        }
+
+        lastGradientMagnitude = Math.sqrt(
+            squaredTotal / Math.max(1, parameterCount)
+        )
+    }
+
+    function optimizerUpdate(
+        g: number,
+        first: number,
+        second: number
+    ): void {
+        optimizerFirstResult = first
+        optimizerSecondResult = second
+        optimizerUpdateResult = g
+
+        if (optimizer == Optimizer.SGD) return
+
+        if (optimizer == Optimizer.Momentum) {
+            optimizerFirstResult = momentum * first + g
+            optimizerUpdateResult = optimizerFirstResult
+            return
+        }
+
+        if (optimizer == Optimizer.RMSProp) {
+            optimizerSecondResult =
+                beta2 * second + (1 - beta2) * g * g
+
+            optimizerUpdateResult =
+                g / (Math.sqrt(optimizerSecondResult) + optimizerEpsilon)
+
+            return
+        }
+
+        optimizerFirstResult =
+            beta1 * first + (1 - beta1) * g
+
+        optimizerSecondResult =
+            beta2 * second + (1 - beta2) * g * g
+
+        let correctedFirst =
+            optimizerFirstResult /
+            (1 - Math.pow(beta1, optimizerStepCount))
+
+        let correctedSecond =
+            optimizerSecondResult /
+            (1 - Math.pow(beta2, optimizerStepCount))
+
+        optimizerUpdateResult =
+            correctedFirst /
+            (Math.sqrt(correctedSecond) + optimizerEpsilon)
+    }
+
     // NORMAL TRAINING
 
     //% block="train AI with inputs $input expected outputs $target"
@@ -317,23 +866,13 @@ namespace ArcadeAI {
         if (expected.length != layers[layers.length - 1]) return
 
         flushBatch()
-
         resetBatch()
+
         lastLoss = calculateGradients(
             values, expected, batchWeights, batchBiases
         )
 
-        for (let l = 0; l < weights.length; l++) {
-            for (let n = 0; n < weights[l].length; n++) {
-                biases[l][n] += learningRate * batchBiases[l][n]
-
-                for (let p = 0; p < weights[l][n].length; p++) {
-                    weights[l][n][p] +=
-                        learningRate * batchWeights[l][n][p]
-                }
-            }
-        }
-
+        applyOptimizerStep(1)
         resetBatch()
         markChanged()
     }
@@ -370,6 +909,7 @@ namespace ArcadeAI {
             for (let l = 0; l < batchWeights.length; l++) {
                 for (let n = 0; n < batchWeights[l].length; n++) {
                     batchBiases[l][n] = 0
+
                     for (let p = 0; p < batchWeights[l][n].length; p++) {
                         batchWeights[l][n][p] = 0
                     }
@@ -419,20 +959,10 @@ namespace ArcadeAI {
 
         let count = batchCount
 
-        for (let l = 0; l < weights.length; l++) {
-            for (let n = 0; n < weights[l].length; n++) {
-                biases[l][n] +=
-                    learningRate * batchBiases[l][n] / count
-
-                for (let p = 0; p < weights[l][n].length; p++) {
-                    weights[l][n][p] +=
-                        learningRate * batchWeights[l][n][p] / count
-                }
-            }
-        }
-
+        applyOptimizerStep(count)
         resetBatch()
         markChanged()
+
         return true
     }
 
@@ -464,6 +994,7 @@ namespace ArcadeAI {
                 let sourceX = Math.floor(
                     x * picture.width / targetWidth
                 )
+
                 let sourceY = Math.floor(
                     y * picture.height / targetHeight
                 )
@@ -484,6 +1015,7 @@ namespace ArcadeAI {
         noise: number
     ): string {
         let values = parseValues(input)
+
         if (values.length == 0) return ""
 
         noise = Math.max(0, Math.min(0.5, noise))
@@ -498,7 +1030,6 @@ namespace ArcadeAI {
 
     // SELF-SUPERVISED RECONSTRUCTION
 
-    // Requires input size and output size to match.
     //% block="self train AI to reconstruct inputs $input"
     export function selfTrain(input: string): void {
         if (!networkReady) return
@@ -576,6 +1107,7 @@ namespace ArcadeAI {
         }
 
         qValues.push(values)
+
         return qStates.length - 1
     }
 
@@ -681,11 +1213,11 @@ namespace ArcadeAI {
             }
         }
 
-        // Maximum serialized data length
         if (data.length > 7840) return false
 
         settings.writeString(storageKey, data)
         dirty = false
+
         return true
     }
 
@@ -710,6 +1242,7 @@ namespace ArcadeAI {
 
         let values = sections[2].split(",")
         let position = 0
+
         let newWeights: number[][][] = []
         let newBiases: number[][] = []
 
@@ -721,6 +1254,7 @@ namespace ArcadeAI {
                 if (position >= values.length - 1) return false
 
                 let bias = parseFloat(values[position++])
+
                 if (isNaN(bias)) return false
 
                 layerBiases.push(bias)
@@ -731,6 +1265,7 @@ namespace ArcadeAI {
                     if (position >= values.length - 1) return false
 
                     let weight = parseFloat(values[position++])
+
                     if (isNaN(weight)) return false
 
                     row.push(weight)
@@ -749,8 +1284,12 @@ namespace ArcadeAI {
 
         networkReady = true
         dirty = false
+
         buildWorkspaces()
         resetBatch()
+        resetOptimizerState()
+        clearBestWeights()
+        clearDatasets()
 
         return true
     }
