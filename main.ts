@@ -10,30 +10,46 @@ namespace ArcadeAI {
     let biases: number[][] = []
     let learningRate = 0.1
     let networkReady = false
+
     let saveEnabled = false
     let saveMode = AutoSaveMode.EveryInterval
     let saveInterval = 10
     let elapsedSeconds = 0
     let dirty = false
     let storageKey = "ArcadeAI.Network"
+
     let batchSize = 8
     let batchCount = 0
     let batchLossTotal = 0
     let lastLoss = 0
     let batchWeights: number[][][] = []
     let batchBiases: number[][] = []
+
     let activationBuffers: number[][] = []
     let deltaBuffers: number[][] = []
+
     let replayInputs: string[] = []
     let replayTargets: string[] = []
     let replayCapacity = 100
+
     let qStates: string[] = []
     let qValues: number[][] = []
+
+    // GRADUAL TRAINING
+    let gradualInput = ""
+    let gradualTarget = ""
+    let gradualRemaining = 0
+    let gradualPerUpdate = 4
+    let gradualActive = false
 
     function sigmoid(x: number): number {
         if (x < -20) x = -20
         if (x > 20) x = 20
         return 1 / (1 + Math.exp(-x))
+    }
+
+    function relu(x: number): number {
+        return Math.max(0, x)
     }
 
     function randomWeight(): number {
@@ -43,31 +59,42 @@ namespace ArcadeAI {
     function parseValues(data: string): number[] {
         let result: number[] = []
         let parts = data.split(",")
+
         for (let i = 0; i < parts.length; i++) {
             let value = parseFloat(parts[i])
             if (isNaN(value)) return []
             result.push(value)
         }
+
         return result
     }
 
     function markChanged(): void {
         dirty = true
-        if (saveEnabled && saveMode == AutoSaveMode.EveryLearningUpdate) {
+
+        if (saveEnabled &&
+            saveMode == AutoSaveMode.EveryLearningUpdate) {
             saveAI()
         }
     }
 
+    // NETWORK CREATION
+
     //% block="create AI network with layers $sizes"
-    //% sizes.defl="2,8,2"
+    //% sizes.defl="2,8,1"
     export function createNetwork(sizes: string): void {
         let newLayers: number[] = []
         let parts = sizes.split(",")
+
         if (parts.length < 2 || parts.length > 6) return
 
         for (let i = 0; i < parts.length; i++) {
             let amount = parseInt(parts[i])
-            if (isNaN(amount) || amount < 1 || amount > 128) return
+
+            if (isNaN(amount) || amount < 1 || amount > 128) {
+                return
+            }
+
             newLayers.push(amount)
         }
 
@@ -81,9 +108,11 @@ namespace ArcadeAI {
 
             for (let n = 0; n < layers[l]; n++) {
                 let row: number[] = []
+
                 for (let p = 0; p < layers[l - 1]; p++) {
                     row.push(randomWeight())
                 }
+
                 layerWeights.push(row)
                 layerBiases.push(randomWeight())
             }
@@ -104,28 +133,42 @@ namespace ArcadeAI {
         learningRate = Math.max(0.001, Math.min(1, rate))
     }
 
+    // WORKSPACES
+
     function buildWorkspaces(): void {
         activationBuffers = []
         deltaBuffers = []
 
         let inputBuffer: number[] = []
-        for (let i = 0; i < layers[0]; i++) inputBuffer.push(0)
+
+        for (let i = 0; i < layers[0]; i++) {
+            inputBuffer.push(0)
+        }
+
         activationBuffers.push(inputBuffer)
 
         for (let l = 1; l < layers.length; l++) {
             let activation: number[] = []
             let delta: number[] = []
+
             for (let n = 0; n < layers[l]; n++) {
                 activation.push(0)
                 delta.push(0)
             }
+
             activationBuffers.push(activation)
             deltaBuffers.push(delta)
         }
     }
 
+    // FORWARD PROPAGATION
+    // Hidden layers use ReLU.
+    // Output layer uses sigmoid.
+
     function forward(input: number[]): number[][] {
         activationBuffers[0] = input
+
+        let finalLayer = weights.length - 1
 
         for (let l = 0; l < weights.length; l++) {
             let previous = activationBuffers[l]
@@ -139,17 +182,24 @@ namespace ArcadeAI {
                     sum += row[p] * previous[p]
                 }
 
-                current[n] = sigmoid(sum)
+                if (l == finalLayer) {
+                    current[n] = sigmoid(sum)
+                } else {
+                    current[n] = relu(sum)
+                }
             }
         }
 
         return activationBuffers
     }
 
+    // PREDICTION
+
     //% block="AI predict from inputs $input"
     //% input.defl="0,1"
     export function predict(input: string): string {
         if (!networkReady) return ""
+
         let values = parseValues(input)
         if (values.length != layers[0]) return ""
 
@@ -160,6 +210,7 @@ namespace ArcadeAI {
     //% block="AI predict highest output from inputs $input"
     export function predictClass(input: string): number {
         if (!networkReady) return -1
+
         let values = parseValues(input)
         if (values.length != layers[0]) return -1
 
@@ -174,6 +225,8 @@ namespace ArcadeAI {
         return best
     }
 
+    // GRADIENT CALCULATION
+
     function calculateGradients(
         input: number[],
         expected: number[],
@@ -185,34 +238,49 @@ namespace ArcadeAI {
         let last = weights.length - 1
         let loss = 0
 
+        // Output layer: sigmoid derivative.
+
         for (let n = 0; n < layers[last + 1]; n++) {
             let output = activations[last + 1][n]
             let error = expected[n] - output
+
             loss += error * error
-            deltas[last][n] = error * output * (1 - output)
+            deltas[last][n] =
+                error * output * (1 - output)
         }
 
         loss = loss / expected.length
+
+        // Hidden layers: ReLU derivative.
 
         for (let l = last - 1; l >= 0; l--) {
             for (let n = 0; n < layers[l + 1]; n++) {
                 let error = 0
 
                 for (let next = 0; next < layers[l + 2]; next++) {
-                    error += weights[l + 1][next][n] * deltas[l + 1][next]
+                    error += weights[l + 1][next][n] *
+                        deltas[l + 1][next]
                 }
 
                 let output = activations[l + 1][n]
-                deltas[l][n] = error * output * (1 - output)
+
+                if (output > 0) {
+                    deltas[l][n] = error
+                } else {
+                    deltas[l][n] = 0
+                }
             }
         }
+
+        // Accumulate gradients.
 
         for (let l = 0; l < weights.length; l++) {
             for (let n = 0; n < weights[l].length; n++) {
                 gradientBiases[l][n] += deltas[l][n]
 
                 for (let p = 0; p < weights[l][n].length; p++) {
-                    gradientWeights[l][n][p] += deltas[l][n] * activations[l][p]
+                    gradientWeights[l][n][p] +=
+                        deltas[l][n] * activations[l][p]
                 }
             }
         }
@@ -258,34 +326,7 @@ namespace ArcadeAI {
         return result
     }
 
-    //% block="train AI with inputs $input expected outputs $target"
-    export function train(input: string, target: string): void {
-        if (!networkReady) return
-
-        let values = parseValues(input)
-        let expected = parseValues(target)
-
-        if (values.length != layers[0]) return
-        if (expected.length != layers[layers.length - 1]) return
-
-        flushBatch()
-        resetBatch()
-
-        lastLoss = calculateGradients(values, expected, batchWeights, batchBiases)
-
-        for (let l = 0; l < weights.length; l++) {
-            for (let n = 0; n < weights[l].length; n++) {
-                biases[l][n] += learningRate * batchBiases[l][n]
-
-                for (let p = 0; p < weights[l][n].length; p++) {
-                    weights[l][n][p] += learningRate * batchWeights[l][n][p]
-                }
-            }
-        }
-
-        resetBatch()
-        markChanged()
-    }
+    // RESET MINI-BATCH
 
     function resetBatch(): void {
         let rebuild = batchWeights.length != weights.length ||
@@ -329,14 +370,10 @@ namespace ArcadeAI {
         batchLossTotal = 0
     }
 
-    //% block="set AI batch size $size"
-    export function setBatchSize(size: number): void {
-        flushBatch()
-        batchSize = Math.max(1, Math.min(64, Math.floor(size)))
-    }
+    // NORMAL TRAINING
 
-    //% block="train AI batch example inputs $input expected outputs $target"
-    export function trainBatchExample(input: string, target: string): void {
+    //% block="train AI with inputs $input expected outputs $target"
+    export function train(input: string, target: string): void {
         if (!networkReady) return
 
         let values = parseValues(input)
@@ -345,13 +382,60 @@ namespace ArcadeAI {
         if (values.length != layers[0]) return
         if (expected.length != layers[layers.length - 1]) return
 
-        let loss = calculateGradients(values, expected, batchWeights, batchBiases)
+        flushBatch()
+        resetBatch()
+
+        lastLoss = calculateGradients(
+            values, expected, batchWeights, batchBiases
+        )
+
+        for (let l = 0; l < weights.length; l++) {
+            for (let n = 0; n < weights[l].length; n++) {
+                biases[l][n] += learningRate * batchBiases[l][n]
+
+                for (let p = 0; p < weights[l][n].length; p++) {
+                    weights[l][n][p] +=
+                        learningRate * batchWeights[l][n][p]
+                }
+            }
+        }
+
+        resetBatch()
+        markChanged()
+    }
+
+    // MINI-BATCH TRAINING
+
+    //% block="set AI batch size $size"
+    export function setBatchSize(size: number): void {
+        flushBatch()
+        batchSize = Math.max(1, Math.min(64, Math.floor(size)))
+    }
+
+    //% block="train AI batch example inputs $input expected outputs $target"
+    export function trainBatchExample(
+        input: string,
+        target: string
+    ): void {
+        if (!networkReady) return
+
+        let values = parseValues(input)
+        let expected = parseValues(target)
+
+        if (values.length != layers[0]) return
+        if (expected.length != layers[layers.length - 1]) return
+
+        let loss = calculateGradients(
+            values, expected, batchWeights, batchBiases
+        )
 
         batchCount++
         batchLossTotal += loss
         lastLoss = batchLossTotal / batchCount
 
-        if (batchCount >= batchSize) flushBatch()
+        if (batchCount >= batchSize) {
+            flushBatch()
+        }
     }
 
     //% block="apply AI batch"
@@ -362,10 +446,12 @@ namespace ArcadeAI {
 
         for (let l = 0; l < weights.length; l++) {
             for (let n = 0; n < weights[l].length; n++) {
-                biases[l][n] += learningRate * batchBiases[l][n] / count
+                biases[l][n] +=
+                    learningRate * batchBiases[l][n] / count
 
                 for (let p = 0; p < weights[l][n].length; p++) {
-                    weights[l][n][p] += learningRate * batchWeights[l][n][p] / count
+                    weights[l][n][p] +=
+                        learningRate * batchWeights[l][n][p] / count
                 }
             }
         }
@@ -385,6 +471,59 @@ namespace ArcadeAI {
         return batchCount
     }
 
+    // GRADUAL TRAINING
+
+    //% block="set AI gradual training speed examples per update $amount"
+    //% amount.defl=4
+    export function setGradualSpeed(amount: number): void {
+        gradualPerUpdate = Math.max(1, Math.min(100, Math.floor(amount)))
+    }
+
+    //% block="train AI gradually inputs $input expected outputs $target repetitions $amount"
+    //% input.defl="0,1"
+    //% target.defl="0"
+    //% amount.defl=1000
+    export function trainGradually(
+        input: string,
+        target: string,
+        amount: number
+    ): void {
+        if (!networkReady) return
+
+        let values = parseValues(input)
+        let expected = parseValues(target)
+
+        if (values.length != layers[0]) return
+        if (expected.length != layers[layers.length - 1]) return
+
+        gradualInput = input
+        gradualTarget = target
+        gradualRemaining = Math.max(
+            0, Math.min(100000, Math.floor(amount))
+        )
+
+        gradualActive = gradualRemaining > 0
+    }
+
+    //% block="AI gradual training active"
+    export function isGradualTraining(): boolean {
+        return gradualActive
+    }
+
+    //% block="AI gradual training remaining"
+    export function gradualRemainingCount(): number {
+        return gradualRemaining
+    }
+
+    //% block="stop AI gradual training"
+    export function stopGradualTraining(): void {
+        gradualActive = false
+        gradualRemaining = 0
+        flushBatch()
+    }
+
+    // IMAGE INPUT
+
     //% block="convert image to AI inputs $picture width $targetWidth height $targetHeight"
     export function imageToInputs(
         picture: Image,
@@ -398,8 +537,13 @@ namespace ArcadeAI {
 
         for (let y = 0; y < targetHeight; y++) {
             for (let x = 0; x < targetWidth; x++) {
-                let sourceX = Math.floor(x * picture.width / targetWidth)
-                let sourceY = Math.floor(y * picture.height / targetHeight)
+                let sourceX = Math.floor(
+                    x * picture.width / targetWidth
+                )
+                let sourceY = Math.floor(
+                    y * picture.height / targetHeight
+                )
+
                 let pixel = picture.getPixel(sourceX, sourceY)
                 result.push(pixel / 15)
             }
@@ -408,8 +552,13 @@ namespace ArcadeAI {
         return result.join(",")
     }
 
+    // INPUT AUGMENTATION
+
     //% block="augment AI inputs $input noise $noise"
-    export function augmentInputs(input: string, noise: number): string {
+    export function augmentInputs(
+        input: string,
+        noise: number
+    ): string {
         let values = parseValues(input)
         if (values.length == 0) return ""
 
@@ -423,16 +572,21 @@ namespace ArcadeAI {
         return values.join(",")
     }
 
+    // SELF-SUPERVISED LEARNING
+
     //% block="self train AI to reconstruct inputs $input"
     export function selfTrain(input: string): void {
         if (!networkReady) return
 
         let values = parseValues(input)
+
         if (values.length != layers[0]) return
         if (values.length != layers[layers.length - 1]) return
 
         trainBatchExample(input, input)
     }
+
+    // EXPERIENCE REPLAY
 
     //% block="set AI replay capacity $capacity"
     export function setReplayCapacity(capacity: number): void {
@@ -445,7 +599,10 @@ namespace ArcadeAI {
     }
 
     //% block="remember AI example inputs $input target $target"
-    export function rememberExample(input: string, target: string): void {
+    export function rememberExample(
+        input: string,
+        target: string
+    ): void {
         if (replayInputs.length >= replayCapacity) {
             replayInputs.shift()
             replayTargets.shift()
@@ -465,7 +622,11 @@ namespace ArcadeAI {
             if (replayInputs.length == 0) return
 
             let index = randint(0, replayInputs.length - 1)
-            trainBatchExample(replayInputs[index], replayTargets[index])
+
+            trainBatchExample(
+                replayInputs[index],
+                replayTargets[index]
+            )
         }
     }
 
@@ -473,6 +634,8 @@ namespace ArcadeAI {
     export function replaySize(): number {
         return replayInputs.length
     }
+
+    // REINFORCEMENT LEARNING
 
     function getStateIndex(state: string, actions: number): number {
         for (let i = 0; i < qStates.length; i++) {
@@ -482,26 +645,38 @@ namespace ArcadeAI {
         qStates.push(state)
 
         let values: number[] = []
-        for (let i = 0; i < actions; i++) values.push(0)
+
+        for (let i = 0; i < actions; i++) {
+            values.push(0)
+        }
 
         qValues.push(values)
         return qStates.length - 1
     }
 
     //% block="AI choose action in state $state actions $actions exploration $epsilon"
-    export function chooseAction(state: string, actions: number, epsilon: number): number {
+    export function chooseAction(
+        state: string,
+        actions: number,
+        epsilon: number
+    ): number {
         actions = Math.max(1, Math.min(32, actions))
         epsilon = Math.max(0, Math.min(1, epsilon))
 
         let index = getStateIndex(state, actions)
+
         if (qValues[index].length != actions) return 0
 
-        if (Math.random() < epsilon) return randint(0, actions - 1)
+        if (Math.random() < epsilon) {
+            return randint(0, actions - 1)
+        }
 
         let best = 0
 
         for (let i = 1; i < actions; i++) {
-            if (qValues[index][i] > qValues[index][best]) best = i
+            if (qValues[index][i] > qValues[index][best]) {
+                best = i
+            }
         }
 
         return best
@@ -517,6 +692,7 @@ namespace ArcadeAI {
         gamma: number
     ): void {
         let actions = 4
+
         let current = getStateIndex(state, actions)
         let next = getStateIndex(nextState, actions)
 
@@ -525,19 +701,28 @@ namespace ArcadeAI {
         let bestNext = qValues[next][0]
 
         for (let i = 1; i < actions; i++) {
-            if (qValues[next][i] > bestNext) bestNext = qValues[next][i]
+            if (qValues[next][i] > bestNext) {
+                bestNext = qValues[next][i]
+            }
         }
 
         alpha = Math.max(0, Math.min(1, alpha))
         gamma = Math.max(0, Math.min(1, gamma))
 
         let oldValue = qValues[current][action]
+
         qValues[current][action] =
-            oldValue + alpha * (reward + gamma * bestNext - oldValue)
+            oldValue + alpha *
+            (reward + gamma * bestNext - oldValue)
     }
 
+    // AUTOMATIC SAVING
+
     //% block="enable AI auto save mode $mode interval $seconds seconds"
-    export function enableAutoSave(mode: AutoSaveMode, seconds: number): void {
+    export function enableAutoSave(
+        mode: AutoSaveMode,
+        seconds: number
+    ): void {
         saveEnabled = true
         saveMode = mode
         saveInterval = Math.max(1, Math.min(3600, seconds))
@@ -581,13 +766,16 @@ namespace ArcadeAI {
     //% block="load saved AI"
     export function loadAI(): boolean {
         let data = settings.readString(storageKey)
+
         if (!data || data.length < 10) return false
 
         let sections = data.split("|")
+
         if (sections.length != 3) return false
         if (sections[0] != "ARCADEAI2") return false
 
         let newLayers = parseValues(sections[1])
+
         if (newLayers.length < 2 || newLayers.length > 6) return false
 
         for (let i = 0; i < newLayers.length; i++) {
@@ -608,6 +796,7 @@ namespace ArcadeAI {
 
                 let bias = parseFloat(values[position++])
                 if (isNaN(bias)) return false
+
                 layerBiases.push(bias)
 
                 let row: number[] = []
@@ -617,6 +806,7 @@ namespace ArcadeAI {
 
                     let weight = parseFloat(values[position++])
                     if (isNaN(weight)) return false
+
                     row.push(weight)
                 }
 
@@ -630,11 +820,12 @@ namespace ArcadeAI {
         layers = newLayers
         weights = newWeights
         biases = newBiases
+
         networkReady = true
         dirty = false
-
         buildWorkspaces()
         resetBatch()
+
         return true
     }
 
@@ -643,6 +834,8 @@ namespace ArcadeAI {
         let data = settings.readString(storageKey)
         return !!data && data.length > 0
     }
+
+    // INFORMATION
 
     //% block="AI is ready"
     export function isReady(): boolean {
@@ -660,6 +853,27 @@ namespace ArcadeAI {
         if (!networkReady) return 0
         return layers[layers.length - 1]
     }
+
+    // GRADUAL TRAINING TIMER
+
+    game.onUpdateInterval(1, function () {
+        if (!gradualActive || !networkReady) return
+
+        let work = Math.min(gradualPerUpdate, gradualRemaining)
+
+        for (let i = 0; i < work; i++) {
+            trainBatchExample(gradualInput, gradualTarget)
+            gradualRemaining--
+        }
+
+        if (gradualRemaining <= 0) {
+            gradualRemaining = 0
+            gradualActive = false
+            flushBatch()
+        }
+    })
+
+    // AUTO SAVE TIMER
 
     game.onUpdateInterval(1000, function () {
         if (!saveEnabled) return
