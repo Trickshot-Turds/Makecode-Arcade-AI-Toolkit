@@ -1,4 +1,4 @@
-// ArcadeAI 5.0 | Offline learning for MakeCode Arcade
+// ArcadeAI 5.0.1 | Offline learning for MakeCode Arcade
 // SGD, Momentum, Adam, RMSProp
 // Mini-batch training, gradient clipping, best weights
 // Training, validation and test datasets
@@ -288,8 +288,9 @@ namespace ArcadeAI {
     //% group="Training"
     //% block="set AI optimizer $method"
     export function setOptimizer(method: number): void {
+        if (!finite(method) || method!=Math.floor(method) || method<0 || method>6) { fail("Unknown optimizer"); return }
         flushBatch()
-        if (!finite(method)) return
+        lastError=""
         if (method <= 0) optimizer = Optimizer.SGD
         else if (method == 1) optimizer = Optimizer.Momentum
         else if (method == 2) optimizer = Optimizer.Adam
@@ -570,7 +571,7 @@ namespace ArcadeAI {
     //% background.defl=0 width.defl=5 height.defl=5
     export function imageMask(picture: Image, width: number, height: number, background: number): number[] {
         if (!picture || width < 1 || height < 1 || width != Math.floor(width) ||
-            height != Math.floor(height) || width*height > 4096 || background < 0 || background > 15) {
+            height != Math.floor(height) || width*height > 4096 || background != Math.floor(background) || background < 0 || background > 15) {
             fail("Invalid image mask size or background")
             return []
         }
@@ -628,7 +629,7 @@ namespace ArcadeAI {
     //% group="Prediction"
     //% block="AI predict highest output from inputs $input"
     export function predictClass(input: string): number {
-        if (!networkReady) return -1
+        if (!networkReady) { fail("Create a network first"); return -1 }
         let values = readInput(input)
         if (values.length != layers[0]) {
             fail("Invalid prediction input")
@@ -637,7 +638,7 @@ namespace ArcadeAI {
         lastError = ""
 
         let scores = forward(values, true)[layers.length-1]
-        if (scores.length == 1) return scores[0] >= 0 ? 1 : 0
+        if (scores.length == 1) return scores[0] >= (outputMode == OutputMode.Linear ? 0.5 : 0) ? 1 : 0
         return label(scores)
     }
 
@@ -827,7 +828,8 @@ namespace ArcadeAI {
     //% group="Training"
     //% block="AI train number arrays $input target $target"
     export function trainNumbers(input: number[], target: number[]): boolean {
-        if (!input || !target || !validPair(input, target)) return false
+        if (!input || !target) return fail("Missing training array")
+        if (!validPair(input, target)) return false
         for (let x of input) if (!finite(x)) return fail("Invalid input")
         for (let y of target) if (!finite(y)) return fail("Invalid target")
         lastLoss = calculateGradients(input, target)
@@ -1322,7 +1324,7 @@ namespace ArcadeAI {
 
     // Use the status-returning settings primitive so a failed write can be reported.
     //% shim=settings::_set
-    declare function storeModel(key: string, data: Buffer): number
+    declare function storeModel(key: string, data: Buffer): int32
 
     function checksum(data: Buffer): number {
         let h = 17
@@ -1734,11 +1736,22 @@ namespace ArcadeAI {
     export function rememberTransition(state: number[],action: number,reward: number,nextState: number[],terminal: boolean): boolean {
         if (!capacityD || !validState(state) || (!terminal && !validState(nextState)) || !finite(reward) ||
             action<0 || action>=outputCount() || action!=Math.floor(action)) return fail("Check DQN and transition")
-        states[writeAt]=cloneNumbers(state)
-        future[writeAt]=terminal ? [] : cloneNumbers(nextState)
-        rewards[writeAt]=reward
-        moves[writeAt]=action
-        terminals[writeAt]=terminal
+        let current=cloneNumbers(state)
+        let next:number[]=[]
+        if(!terminal)next=cloneNumbers(nextState)
+        if(writeAt==moves.length){
+            states.push(current)
+            future.push(next)
+            rewards.push(reward)
+            moves.push(action)
+            terminals.push(terminal)
+        }else{
+            states[writeAt]=current
+            future[writeAt]=next
+            rewards[writeAt]=reward
+            moves[writeAt]=action
+            terminals[writeAt]=terminal
+        }
         writeAt=(writeAt+1)%capacityD
         lastError=""
         return true
