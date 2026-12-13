@@ -1,4 +1,4 @@
-// ArcadeAI 5.0.1 | Offline learning for MakeCode Arcade
+// ArcadeAI 5.0.2 | Offline learning for MakeCode Arcade
 // SGD, Momentum, Adam, RMSProp
 // Mini-batch training, gradient clipping, best weights
 // Training, validation and test datasets
@@ -517,7 +517,7 @@ namespace ArcadeAI {
     }
 
     // Flat rows are [bias, w0, w1, ...]. Offsets are shared by all passes.
-    function forward(input: number[], classOnly: boolean = false, frozen: boolean = false): number[][] {
+    function forward(input: number[], classOnly: boolean, frozen: boolean): number[][] {
         activationBuffers[0] = input
         let finalLayer = layers.length - 1
         let params = frozen ? targetNet : theta
@@ -607,7 +607,7 @@ namespace ArcadeAI {
             return []
         }
         lastError = ""
-        let out = forward(input)[layers.length-1]
+        let out = forward(input, false, false)[layers.length-1]
         activationBuffers[0] = []
         return cloneNumbers(out)
     }
@@ -622,7 +622,7 @@ namespace ArcadeAI {
             return ""
         }
         lastError = ""
-        let result = forward(values)
+        let result = forward(values, false, false)
         return result[result.length - 1].join(",")
     }
 
@@ -637,7 +637,7 @@ namespace ArcadeAI {
         }
         lastError = ""
 
-        let scores = forward(values, true)[layers.length-1]
+        let scores = forward(values, true, false)[layers.length-1]
         if (scores.length == 1) return scores[0] >= (outputMode == OutputMode.Linear ? 0.5 : 0) ? 1 : 0
         return label(scores)
     }
@@ -652,19 +652,19 @@ namespace ArcadeAI {
             return -1
         }
         lastError = ""
-        return forward(x)[layers.length - 1][index]
+        return forward(x, false, false)[layers.length - 1][index]
     }
 
     // GRADIENT CALCULATION
 
-    function calculateGradients(input: number[], expected: number[], action: number = -1): number {
+    function calculateGradients(input: number[], expected: number[], action: number): number {
         let last = layers.length - 1
         if (!grad.length) grad = zeros(totalParameters)
         if (!deltaBuffers.length) {
             deltaBuffers.push([])
             for (let l = 1; l <= last; l++) deltaBuffers.push(zeros(layers[l]))
         }
-        let acts = forward(input)
+        let acts = forward(input, false, false)
         let out = acts[last]
         let loss = action < 0 ? objective(expected, out) : 0
         let error = deltaBuffers[last]
@@ -811,7 +811,7 @@ namespace ArcadeAI {
 
         flushBatch()
 
-        lastLoss = calculateGradients(values, expected)
+        lastLoss = calculateGradients(values, expected, -1)
 
         applyOptimizerStep(1)
         resetBatch()
@@ -832,7 +832,7 @@ namespace ArcadeAI {
         if (!validPair(input, target)) return false
         for (let x of input) if (!finite(x)) return fail("Invalid input")
         for (let y of target) if (!finite(y)) return fail("Invalid target")
-        lastLoss = calculateGradients(input, target)
+        lastLoss = calculateGradients(input, target, -1)
         activationBuffers[0] = []
         batchCount++
         if (batchCount >= batchSize) flushBatch()
@@ -856,7 +856,7 @@ namespace ArcadeAI {
         let expected = parseValues(target)
         if (!validPair(values, expected)) return
 
-        lastLoss = calculateGradients(values, expected)
+        lastLoss = calculateGradients(values, expected, -1)
 
         batchCount++
         if (batchCount >= batchSize) flushBatch()
@@ -1034,7 +1034,7 @@ namespace ArcadeAI {
         let end = Math.min(size, cursor + Math.floor(examples))
         while (cursor < end) {
             let idx = trainingOrder[cursor++]
-            epochLoss += calculateGradients(trainingInputs[idx], trainingTargets[idx])
+            epochLoss += calculateGradients(trainingInputs[idx], trainingTargets[idx], -1)
             batchCount++
             if (batchCount >= batchSize) flushBatch()
         }
@@ -1085,7 +1085,7 @@ namespace ArcadeAI {
         predicted = zeros(classes)
         trueHits = zeros(classes)
         for (let i = 0; i < inputs.length; i++) {
-            let out = forward(inputs[i])[layers.length - 1]
+            let out = forward(inputs[i], false, false)[layers.length - 1]
             let y = targets[i]
             total += objective(y, out)
             let a = label(y)
@@ -1772,7 +1772,7 @@ namespace ArcadeAI {
             let i=Math.floor(random01()*moves.length)
             let y=rewards[i]
             if (!terminals[i]) {
-                let chosen=label(forward(future[i],true)[last])
+                let chosen=label(forward(future[i],true, false)[last])
                 y+=gammaD*forward(future[i],true,true)[last][chosen]
             }
             loss+=calculateGradients(states[i],[y],moves[i])
@@ -1841,7 +1841,7 @@ namespace ArcadeAI {
         }
         let text=prompt
         for (let i=0;i<count;i++) {
-            let scores=forward(contextRow(text,text.length,alphabet,context),true)[layers.length-1]
+            let scores=forward(contextRow(text,text.length,alphabet,context),true, false)[layers.length-1]
             let chosen=label(scores)
             if (temperature>0) {
                 let peak=scores[chosen]
