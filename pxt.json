@@ -1,4 +1,3 @@
-
 {
     "name": "arcade-ai-toolkit",
     "version": "1.0.0",
@@ -7,7 +6,8 @@
         "device": "*"
     },
     "files": [
-        "main.ts"
+        "main.ts",
+        "beginner.ts"
     ],
     "supportedTargets": [
         "arcade"
