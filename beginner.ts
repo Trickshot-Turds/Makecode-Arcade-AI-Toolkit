@@ -3,11 +3,21 @@
 // This file adds no task-specific models, bots, or pre-trained behaviours.
 
 namespace ArcadeAI {
+    let beginnerLastError = ""
     let beginnerInputNames: string[] = []
     let beginnerOutputNames: string[] = []
     let beginnerInputs: number[] = []
     let beginnerTargets: number[] = []
     let beginnerPredictionValues: number[] = []
+
+    function beginnerFail(message: string): boolean {
+        beginnerLastError = message
+        return false
+    }
+
+    //% group="Easy Builder"
+    //% block="AI beginner builder last error"
+    export function beginnerGetLastError(): string { return beginnerLastError }
 
     function beginnerFinite(value: number): boolean {
         return value == value && Math.abs(value) <= 3.4e38
@@ -36,7 +46,7 @@ namespace ArcadeAI {
         if (!beginnerFinite(inputs) || !beginnerFinite(outputs) ||
             inputs < 1 || outputs < 1 || inputs != Math.floor(inputs) ||
             outputs != Math.floor(outputs) || inputs > 4096 || outputs > 4096) {
-            return fail("Input and output counts must be whole numbers from 1 to 4096")
+            return beginnerFail("Input and output counts must be whole numbers from 1 to 4096")
         }
 
         let shape = "" + inputs
@@ -44,11 +54,11 @@ namespace ArcadeAI {
         shape += "," + outputs
 
         if (estimateParameters(shape) <= 0) {
-            return fail("Check hidden layer sizes. Use comma-separated whole numbers, such as 16,8")
+            return beginnerFail("Check hidden layer sizes. Use comma-separated whole numbers, such as 16,8")
         }
 
         createNetwork(shape)
-        if (!isReady()) return false
+        if (!isReady()) return beginnerFail(getLastError())
         setOutputMode(mode)
 
         beginnerInputNames = []
@@ -58,6 +68,7 @@ namespace ArcadeAI {
         beginnerPredictionValues = []
         for (let i = 0; i < inputs; i++) beginnerInputNames.push("Input " + (i + 1))
         for (let i = 0; i < outputs; i++) beginnerOutputNames.push("Output " + (i + 1))
+        beginnerLastError = ""
         return getLastError() == ""
     }
 
@@ -67,19 +78,20 @@ namespace ArcadeAI {
         beginnerInputs = []
         beginnerTargets = []
         beginnerPredictionValues = []
+        beginnerLastError = ""
     }
 
     //% group="Easy Builder"
     //% block="add input named $name value $value"
     export function beginnerAddInput(name: string, value: number): boolean {
         if (!isReady() || !beginnerValidName(name) || !beginnerFinite(value))
-            return fail("Give this input a name and a valid number")
+            return beginnerFail("Give this input a name and a valid number")
         if (beginnerInputs.length >= inputCount())
-            return fail("This example already has all the network inputs")
+            return beginnerFail("This example already has all the network inputs")
         let index = beginnerInputs.length
         if (index < beginnerInputNames.length && beginnerInputNames[index] != name &&
             beginnerInputNames[index] != "Input " + (index + 1))
-            return fail("Keep input names and order consistent across examples")
+            return beginnerFail("Keep input names and order consistent across examples")
         beginnerInputNames[index] = name
         beginnerInputs.push(value)
         return true
@@ -89,13 +101,13 @@ namespace ArcadeAI {
     //% block="add expected output named $name value $value"
     export function beginnerAddExpectedOutput(name: string, value: number): boolean {
         if (!isReady() || !beginnerValidName(name) || !beginnerFinite(value))
-            return fail("Give this output a name and a valid number")
+            return beginnerFail("Give this output a name and a valid number")
         if (beginnerTargets.length >= outputCount())
-            return fail("This example already has all the expected outputs")
+            return beginnerFail("This example already has all the expected outputs")
         let index = beginnerTargets.length
         if (index < beginnerOutputNames.length && beginnerOutputNames[index] != name &&
             beginnerOutputNames[index] != "Output " + (index + 1))
-            return fail("Keep output names and order consistent across examples")
+            return beginnerFail("Keep output names and order consistent across examples")
         beginnerOutputNames[index] = name
         beginnerTargets.push(value)
         return true
@@ -105,7 +117,7 @@ namespace ArcadeAI {
     //% block="teach AI using current example"
     export function beginnerTeachCurrent(): boolean {
         if (beginnerInputs.length != inputCount() || beginnerTargets.length != outputCount())
-            return fail("Add every input and every expected output before teaching")
+            return beginnerFail("Add every input and every expected output before teaching")
         return addTrainingExample(beginnerCsv(beginnerInputs), beginnerCsv(beginnerTargets))
     }
 
@@ -119,7 +131,7 @@ namespace ArcadeAI {
     //% block="predict using current inputs"
     export function beginnerPredictCurrent(): boolean {
         if (beginnerInputs.length != inputCount())
-            return fail("Add every input before asking for a prediction")
+            return beginnerFail("Add every input before asking for a prediction")
         beginnerPredictionValues = predictNumbers(beginnerInputs)
         return beginnerPredictionValues.length == outputCount()
     }
