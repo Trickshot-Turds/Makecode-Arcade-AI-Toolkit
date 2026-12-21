@@ -1,6 +1,7 @@
+ 
 // ArcadeAI 5.0.2 | Offline learning for MakeCode Arcade
 // SGD, Momentum, Adam, RMSProp
-// Mini-batch training, gradient clipping, best weights
+// Mini-batch training, adaptive descent, validation checkpoints, rollback
 // Training, validation and test datasets
 // Accuracy is returned as a percentage: 0 to 100.
 
@@ -173,6 +174,22 @@ namespace ArcadeAI {
     let bestScore = 999999999
     let bestModelReady = false
 
+    // Adaptive descent: validation-driven learning-rate control and rollback.
+    let adaptiveEnabled = false
+    let adaptiveMinRate = 0.00001
+    let adaptiveMaxRate = 0.01
+    let adaptiveIncrease = 1.04
+    let adaptiveDecrease = 0.65
+    let adaptivePatience = 3
+    let adaptiveCooldown = 2
+    let adaptiveBadChecks = 0
+    let adaptiveCooldownLeft = 0
+    let adaptiveBestLoss = 999999999
+    let adaptiveLastStep = -1
+    let adaptiveImprovements = 0
+    let adaptiveRegressions = 0
+    let adaptiveRollbacks = 0
+
     let activationBuffers: number[][] = []
     let deltaBuffers: number[][] = []
 
@@ -269,6 +286,7 @@ namespace ArcadeAI {
         resetBatch()
         resetOptimizerState()
         clearBestWeights()
+        resetAdaptiveCounters()
         dirty = true
     }
 
@@ -276,7 +294,10 @@ namespace ArcadeAI {
     //% block="set AI learning rate $rate"
     export function setLearningRate(rate: number): void {
         if (!finite(rate)) { fail("Invalid training setting"); return }
-        learningRate = Math.max(0.00001, Math.min(1, rate))
+        if (adaptiveEnabled)
+            learningRate = Math.max(adaptiveMinRate, Math.min(adaptiveMaxRate, rate))
+        else
+            learningRate = Math.max(0.00001, Math.min(1, rate))
     }
 
     //% group="Training"
@@ -360,6 +381,74 @@ namespace ArcadeAI {
         bestScore = 999999999
         bestModelReady = false
         stale = 0
+        adaptiveBestLoss = 999999999
+        adaptiveBadChecks = 0
+        adaptiveCooldownLeft = 0
+        adaptiveLastStep = -1
+    }
+
+    function resetAdaptiveCounters() {
+        adaptiveBadChecks = 0
+        adaptiveCooldownLeft = 0
+        adaptiveBestLoss = bestModelReady ? bestScore : 999999999
+        adaptiveLastStep = optimizerStepCount
+        adaptiveImprovements = 0
+        adaptiveRegressions = 0
+        adaptiveRollbacks = 0
+    }
+
+    // Called once for each genuinely new optimizer step, not for repeated
+    // evaluations of unchanged weights.
+    function updateAdaptiveDescent(score: number) {
+        if (!adaptiveEnabled || !networkReady || !finite(score)) return
+        if (optimizerStepCount == adaptiveLastStep) return
+        adaptiveLastStep = optimizerStepCount
+
+        if (adaptiveBestLoss == 999999999) {
+            adaptiveBestLoss = score
+            adaptiveBadChecks = 0
+            return
+        }
+
+        let tolerance = Math.max(0.00000001, Math.abs(adaptiveBestLoss) * 0.0001)
+
+        if (score < adaptiveBestLoss - tolerance) {
+            adaptiveBestLoss = score
+            adaptiveBadChecks = 0
+            adaptiveImprovements++
+            if (adaptiveCooldownLeft > 0) adaptiveCooldownLeft--
+            else learningRate = Math.min(adaptiveMaxRate, learningRate * adaptiveIncrease)
+            return
+        }
+
+        if (score > adaptiveBestLoss + tolerance) {
+            adaptiveRegressions++
+            adaptiveBadChecks++
+            learningRate = Math.max(adaptiveMinRate, learningRate * adaptiveDecrease)
+
+            if (adaptiveBadChecks >= adaptivePatience &&
+                adaptiveCooldownLeft <= 0 && bestModelReady) {
+                // Restore the supervised checkpoint without clearing the DQN
+                // replay buffer. Keep the target network consistent if DQN is active.
+                theta = cloneNumbers(best)
+                if (targetNet.length == theta.length) {
+                    for (let i = 0; i < theta.length; i++) targetNet[i] = theta[i]
+                }
+                cursor = 0
+                epochLoss = 0
+                resetBatch()
+                resetOptimizerState()
+                adaptiveLastStep = optimizerStepCount
+                adaptiveBadChecks = 0
+                adaptiveCooldownLeft = adaptiveCooldown
+                adaptiveRollbacks++
+                markChanged()
+            }
+            return
+        }
+
+        adaptiveBadChecks = 0
+        if (adaptiveCooldownLeft > 0) adaptiveCooldownLeft--
     }
 
     function restartProgress() {
@@ -1132,6 +1221,7 @@ namespace ArcadeAI {
         validationAccuracyPercent = result[1]
 
         considerBestWeights(validationLossValue)
+        updateAdaptiveDescent(validationLossValue)
         return validationLossValue
     }
 
@@ -1505,6 +1595,7 @@ namespace ArcadeAI {
         resetBatch()
         resetOptimizerState()
         clearBestWeights()
+        resetAdaptiveCounters()
         lastError = ""
         return true
     }
@@ -1562,6 +1653,104 @@ namespace ArcadeAI {
     //% group="Training"
     //% block="AI last effective rate"
     export function effectiveRate(): number { return currentRate }
+
+    //% group="Training"
+    //% block="configure adaptive descent minimum rate $minimum maximum rate $maximum"
+    export function configureAdaptiveDescent(minimum: number, maximum: number): void {
+        if (!finite(minimum) || !finite(maximum)) {
+            fail("Invalid adaptive learning-rate limits")
+            return
+        }
+        minimum = Math.max(0.00001, Math.min(1, minimum))
+        maximum = Math.max(0.00001, Math.min(1, maximum))
+        if (minimum > maximum) {
+            let swap = minimum
+            minimum = maximum
+            maximum = swap
+        }
+        adaptiveMinRate = minimum
+        adaptiveMaxRate = maximum
+        learningRate = Math.max(adaptiveMinRate, Math.min(adaptiveMaxRate, learningRate))
+        lastError = ""
+    }
+
+    //% group="Training"
+    //% block="set adaptive descent patience $checks cooldown $cooldown"
+    export function setAdaptivePatience(checks: number, cooldown: number): void {
+        if (!finite(checks) || !finite(cooldown)) {
+            fail("Invalid adaptive patience")
+            return
+        }
+        adaptivePatience = Math.max(1, Math.min(100, Math.floor(checks)))
+        adaptiveCooldown = Math.max(0, Math.min(100, Math.floor(cooldown)))
+        adaptiveBadChecks = 0
+        adaptiveCooldownLeft = 0
+        lastError = ""
+    }
+
+    //% group="Training"
+    //% block="set adaptive descent increase factor $increase decrease factor $decrease"
+    export function setAdaptiveFactors(increase: number, decrease: number): void {
+        if (!finite(increase) || !finite(decrease)) {
+            fail("Invalid adaptive factors")
+            return
+        }
+        adaptiveIncrease = Math.max(1.001, Math.min(2, increase))
+        adaptiveDecrease = Math.max(0.05, Math.min(0.95, decrease))
+        lastError = ""
+    }
+
+    //% group="Training"
+    //% block="enable adaptive descent"
+    export function enableAdaptiveDescent(): void {
+        adaptiveEnabled = true
+        resetAdaptiveCounters()
+        lastError = ""
+    }
+
+    //% group="Training"
+    //% block="disable adaptive descent"
+    export function disableAdaptiveDescent(): void {
+        adaptiveEnabled = false
+        adaptiveBadChecks = 0
+        adaptiveCooldownLeft = 0
+    }
+
+    //% group="Training"
+    //% block="AI adaptive descent enabled"
+    export function isAdaptiveDescentEnabled(): boolean {
+        return adaptiveEnabled
+    }
+
+    //% group="Training"
+    //% block="AI adaptive learning rate"
+    export function getAdaptiveRate(): number {
+        return learningRate
+    }
+
+    //% group="Training"
+    //% block="AI adaptive best validation loss"
+    export function getAdaptiveBestLoss(): number {
+        return adaptiveBestLoss
+    }
+
+    //% group="Training"
+    //% block="AI adaptive improvement count"
+    export function getAdaptiveImprovementCount(): number {
+        return adaptiveImprovements
+    }
+
+    //% group="Training"
+    //% block="AI adaptive regression count"
+    export function getAdaptiveRegressionCount(): number {
+        return adaptiveRegressions
+    }
+
+    //% group="Training"
+    //% block="AI adaptive rollback count"
+    export function getAdaptiveRollbackCount(): number {
+        return adaptiveRollbacks
+    }
 
     //% group="Network"
     //% block="AI check parameter count $sizes"
