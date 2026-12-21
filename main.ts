@@ -1,11 +1,15 @@
- 
-// ArcadeAI 5.0.2 | Offline learning for MakeCode Arcade
-// SGD, Momentum, Adam, RMSProp
-// Mini-batch training, adaptive descent, validation checkpoints, rollback
-// Training, validation and test datasets
+// ArcadeAI 5.4.0 | Offline learning for MakeCode Arcade
+// Start with the "Simple" groups: you choose optimizer, speed, size and look-ahead;
+// learning rates, batches, check sets, early stopping and the DQN loop are handled for you.
+// Every detailed block is under "More". Mix freely: a setting you set with an expert
+// block is left alone by the Simple blocks until "AI let simple blocks manage all settings".
+// Optimizers: SGD, Momentum, Nesterov, Adam, AdamW, RMSProp, Lion
+// Mini-batch training, cosine schedule, adaptive descent, validation checkpoints, rollback
+// Training, validation and test datasets; tabular Q-learning; Double DQN; character models
 // Accuracy is returned as a percentage: 0 to 100.
 
 //% color="#3657AD" weight=85 icon="\uf126" block="Arcade AI"
+//% groups='["Simple brain", "Simple settings", "Simple pictures", "Simple player", "Simple saving", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
 namespace ArcadeAI {
     export enum OutputMode {
         //% block="sigmoid + mean squared error"
@@ -43,6 +47,46 @@ namespace ArcadeAI {
     let grad: number[] = []
     let offset: number[] = []
 
+    // Learning-rate schedule. scheduleStep counts every optimizer step and is not
+    // reset when optimizer moments are reset (rollback, optimizer change), so a
+    // rollback late in training does not restart warmup at full rate.
+    let scheduleSteps = 0
+    let warmSteps = 0
+    let scheduleStep = 0
+    let currentRate = 0
+
+    // Double DQN state.
+    let targetNet: number[] = []
+    let states: number[][] = []
+    let future: number[][] = []
+    let moves: number[] = []
+    let rewards: number[] = []
+    let terminals: boolean[] = []
+    let writeAt = 0
+    let capacityD = 0
+    let syncPeriod = 0
+    let updatesD = 0
+    let gammaD = 0.99
+    // 0 = copy the target network every syncPeriod updates; above 0 = move it
+    // this fraction toward the online network after every update (smoother).
+    let softTau = 0
+
+    const MAX_Q_STATES = 4000
+
+    // When an expert block sets one of these by hand, the Simple blocks stop
+    // changing it. "AI let simple blocks manage settings" hands control back.
+    let simpleApplying = false
+    let ownRate = false
+    let ownBatch = false
+    let ownDecay = false
+    let ownNorm = false
+    let ownClip = false
+    let ownSchedule = false
+    let ownAdaptive = false
+    let ownTau = false
+    const STORAGE_LIMIT = 7840
+
+    //% advanced=true
     //% group="Network"
     //% block="AI random seed $value (0 random)"
     export function setSeed(value: number) {
@@ -55,11 +99,13 @@ namespace ArcadeAI {
         return seed / 2147483647
     }
 
+    //% advanced=true
     //% group="Network"
     //% block="AI hidden activation $kind"
     export function setActivation(kind: Activation) {
-        if (!networkReady || hidden == kind) return
-        if (kind != Activation.Sigmoid && kind != Activation.Tanh && kind != Activation.LeakyReLU) return
+        if (!networkReady) { fail("Create the network before choosing the activation"); return }
+        if (kind != Activation.Sigmoid && kind != Activation.Tanh && kind != Activation.LeakyReLU) { fail("Unknown activation"); return }
+        if (hidden == kind) return
         flushBatch()
         clearTransitions()
         hidden = kind
@@ -69,25 +115,31 @@ namespace ArcadeAI {
         markChanged()
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI weight decay $amount"
     export function setWeightDecay(amount: number) {
+        if (!simpleApplying) ownDecay = true
         if (finite(amount)) decay = Math.max(0, Math.min(1, amount))
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI global gradient norm limit $limit"
     export function setNormLimit(limit: number) {
+        if (!simpleApplying) ownNorm = true
         if (finite(limit)) normLimit = Math.max(0, limit)
     }
 
     let lastError = ""
     let totalParameters = 0
 
+    //% advanced=true
     //% group="Network"
     //% block="AI last error"
     export function getLastError(): string { return lastError }
 
+    //% advanced=true
     //% group="Network"
     //% block="AI parameter count"
     export function parameterCount(): number { return totalParameters }
@@ -143,12 +195,19 @@ namespace ArcadeAI {
     }
 
     export enum Optimizer {
+        //% block="SGD (slow and steady)"
         SGD,
+        //% block="Momentum (builds up speed)"
         Momentum,
+        //% block="Adam (best all-rounder)"
         Adam,
+        //% block="RMSProp (good for changing goals)"
         RMSProp,
+        //% block="AdamW (Adam that generalizes better)"
         AdamW,
+        //% block="Lion (small sure steps)"
         Lion,
+        //% block="Nesterov (momentum that looks ahead)"
         Nesterov
     }
 
@@ -212,8 +271,9 @@ namespace ArcadeAI {
     let dirty = false
     let storageKey = "ArcadeAI.Network"
 
-    let replayInputs: string[] = []
-    let replayTargets: string[] = []
+    // Stored already parsed so replay training does not re-parse strings.
+    let replayInputs: number[][] = []
+    let replayTargets: number[][] = []
     let replayCapacity = 100
 
     let activeActions: number[] = []
@@ -250,12 +310,19 @@ namespace ArcadeAI {
         dirty = true
         if (saveEnabled &&
             saveMode == AutoSaveMode.EveryLearningUpdate) {
-            saveAI()
+            autoSave()
         }
+    }
+
+    // Auto save writes full precision when it fits, otherwise falls back to 8-bit.
+    function autoSave(): boolean {
+        if (!networkReady) return false
+        return writeModel(saveBytes() > STORAGE_LIMIT && compactBytes() <= STORAGE_LIMIT)
     }
 
     // NETWORK CREATION
 
+    //% advanced=true
     //% group="Network"
     //% block="create AI network with layers $sizes"
     //% sizes.defl="2,6,1"
@@ -285,14 +352,17 @@ namespace ArcadeAI {
         buildWorkspaces()
         resetBatch()
         resetOptimizerState()
+        scheduleStep = 0
         clearBestWeights()
         resetAdaptiveCounters()
         dirty = true
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set AI learning rate $rate"
     export function setLearningRate(rate: number): void {
+        if (!simpleApplying) ownRate = true
         if (!finite(rate)) { fail("Invalid training setting"); return }
         if (adaptiveEnabled)
             learningRate = Math.max(adaptiveMinRate, Math.min(adaptiveMaxRate, rate))
@@ -300,12 +370,14 @@ namespace ArcadeAI {
             learningRate = Math.max(0.00001, Math.min(1, rate))
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="choose AI optimizer $method"
     export function chooseOptimizer(method: Optimizer): void {
         setOptimizer(method)
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set AI optimizer $method"
     export function setOptimizer(method: number): void {
@@ -319,9 +391,12 @@ namespace ArcadeAI {
         else if (method == 5) optimizer = Optimizer.Lion
         else if (method == 6) optimizer = Optimizer.Nesterov
         else optimizer = Optimizer.RMSProp
+        // An optimizer picked with an expert block becomes the Simple choice too.
+        if (!simpleApplying) simpleOptimizer = optimizer
         resetOptimizerState()
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set AI momentum $value"
     export function setMomentum(value: number): void {
@@ -329,6 +404,7 @@ namespace ArcadeAI {
         momentum = Math.max(0, Math.min(0.99, value))
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set AI Adam beta one $value"
     export function setBeta1(value: number): void {
@@ -336,6 +412,7 @@ namespace ArcadeAI {
         beta1 = Math.max(0.5, Math.min(0.9999, value))
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set AI Adam beta two $value"
     export function setBeta2(value: number): void {
@@ -343,6 +420,7 @@ namespace ArcadeAI {
         beta2 = Math.max(0.5, Math.min(0.99999, value))
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set AI optimizer epsilon $value"
     export function setOptimizerEpsilon(value: number): void {
@@ -350,9 +428,11 @@ namespace ArcadeAI {
         optimizerEpsilon = Math.max(0.000000001, value)
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set AI gradient clip $value"
     export function setGradientClip(value: number): void {
+        if (!simpleApplying) ownClip = true
         if (!finite(value)) { fail("Invalid training setting"); return }
         gradientClip = Math.max(0, value)
     }
@@ -428,16 +508,7 @@ namespace ArcadeAI {
 
             if (adaptiveBadChecks >= adaptivePatience &&
                 adaptiveCooldownLeft <= 0 && bestModelReady) {
-                // Restore the supervised checkpoint without clearing the DQN
-                // replay buffer. Keep the target network consistent if DQN is active.
-                theta = cloneNumbers(best)
-                if (targetNet.length == theta.length) {
-                    for (let i = 0; i < theta.length; i++) targetNet[i] = theta[i]
-                }
-                cursor = 0
-                epochLoss = 0
-                resetBatch()
-                resetOptimizerState()
+                loadCheckpoint()
                 adaptiveLastStep = optimizerStepCount
                 adaptiveBadChecks = 0
                 adaptiveCooldownLeft = adaptiveCooldown
@@ -462,6 +533,7 @@ namespace ArcadeAI {
         predicted = []
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI release training memory"
     export function releaseTrainingMemory() {
@@ -474,12 +546,14 @@ namespace ArcadeAI {
         clearTransitions()
     }
 
+    //% advanced=true
     //% group="Network"
     //% block="AI allocated parameter slots"
     export function parameterSlots(): number {
         return theta.length + grad.length + first.length + second.length + best.length + targetNet.length
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI consider best weights with score $score"
     export function considerBestWeights(score: number): boolean {
@@ -491,32 +565,45 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI restore best weights"
     export function restoreBestWeights(): boolean {
         if (!networkReady || !bestModelReady) return false
-        clearTransitions()
-        theta = cloneNumbers(best)
-        cursor = 0
-        epochLoss = 0
-        resetBatch()
-        resetOptimizerState()
+        loadCheckpoint()
         markChanged()
         return true
     }
 
+    // Copy the best weights back. The DQN replay buffer is kept, and the target
+    // network is synced so Double DQN stays consistent after a restore.
+    function loadCheckpoint() {
+        // Discard pending gradients: they were computed for the weights being replaced.
+        if (batchCount > 0) grad = []
+        batchCount = 0
+        for (let i = 0; i < theta.length; i++) theta[i] = best[i]
+        if (targetNet.length == theta.length)
+            for (let i = 0; i < theta.length; i++) targetNet[i] = theta[i]
+        cursor = 0
+        epochLoss = 0
+        resetOptimizerState()
+    }
+
+    //% advanced=true
     //% group="Datasets"
     //% block="AI best score"
     export function getBestScore(): number {
         return bestScore
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI has best weights"
     export function hasBestWeights(): boolean {
         return bestModelReady
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI last gradient magnitude"
     export function getGradientMagnitude(): number {
@@ -532,11 +619,13 @@ namespace ArcadeAI {
     }
 
     // Choose before adding examples. Changing the objective clears old examples.
+    //% advanced=true
     //% group="Network"
     //% block="set AI output mode $mode"
     export function setOutputMode(mode: OutputMode): void {
-        if (!networkReady || mode == outputMode) return
-        if (mode != OutputMode.Sigmoid && mode != OutputMode.Classification && mode != OutputMode.Linear) return
+        if (!networkReady) { fail("Create the network before choosing the output mode"); return }
+        if (mode != OutputMode.Sigmoid && mode != OutputMode.Classification && mode != OutputMode.Linear) { fail("Unknown output mode"); return }
+        if (mode == outputMode) return
         flushBatch()
         outputMode = mode
         clearTransitions()
@@ -655,6 +744,7 @@ namespace ArcadeAI {
         return cachedInput
     }
 
+    //% advanced=true
     //% group="Prediction"
     //% block="AI foreground pixels $picture width $width height $height background $background"
     //% background.defl=0 width.defl=5 height.defl=5
@@ -684,6 +774,7 @@ namespace ArcadeAI {
         return result
     }
 
+    //% advanced=true
     //% group="Prediction"
     //% block="AI predict numbers $input"
     export function predictNumbers(input: number[]): number[] {
@@ -701,6 +792,7 @@ namespace ArcadeAI {
         return cloneNumbers(out)
     }
 
+    //% advanced=true
     //% group="Prediction"
     //% block="AI predict from inputs $input"
     export function predict(input: string): string {
@@ -715,6 +807,7 @@ namespace ArcadeAI {
         return result[result.length - 1].join(",")
     }
 
+    //% advanced=true
     //% group="Prediction"
     //% block="AI predict highest output from inputs $input"
     export function predictClass(input: string): number {
@@ -731,6 +824,7 @@ namespace ArcadeAI {
         return label(scores)
     }
 
+    //% advanced=true
     //% group="Prediction"
     //% block="AI output $index for inputs $input"
     //% index.min=0
@@ -844,21 +938,38 @@ namespace ArcadeAI {
         }
         let clip = gradientClip
         let step = learningRate
+        scheduleStep++
         if (scheduleSteps > 0) {
-            if (optimizerStepCount <= warmSteps) step *= optimizerStepCount / warmSteps
+            if (scheduleStep <= warmSteps) step *= scheduleStep / warmSteps
             else {
-                let progress = Math.min(1,(optimizerStepCount-warmSteps)/(scheduleSteps-warmSteps))
+                let progress = Math.min(1,(scheduleStep-warmSteps)/(scheduleSteps-warmSteps))
                 step *= 0.1 + 0.45*(1+Math.cos(Math.PI*progress))
             }
         }
         currentRate = step
         let b1 = beta1
         let b2 = beta2
+        // AdamW and Lion shrink weights directly. Every other optimizer gets
+        // classic L2: decay * weight is added to the gradient before the
+        // optimizer sees it, which is what makes Adam and AdamW differ.
         let decoupled = optimizer == Optimizer.AdamW || lion
         if (decoupled) shrinkWeights(step)
+        let l2 = !decoupled && decay > 0
+        let layer = 1
+        let rowStart = offset.length > 1 ? offset[1] : 0
+        let rowLength = layers.length > 1 ? layers[0] + 1 : 1
+        let layerEnd = layers.length > 1 ? layers[1] * rowLength : 0
         for (let k = 0; k < params.length; k++) {
+            if (k >= layerEnd && layer < layers.length - 1) {
+                layer++
+                rowStart = offset[layer]
+                rowLength = layers[layer - 1] + 1
+                layerEnd = rowStart + layers[layer] * rowLength
+            }
             let g = sums[k] * scale
             sums[k] = 0
+            // Biases sit at the start of each row and are not decayed.
+            if (l2 && (k - rowStart) % rowLength != 0) g -= decay * params[k]
             if (clip > 0) {
                 if (g > clip) g = clip
                 else if (g < -clip) g = -clip
@@ -882,13 +993,13 @@ namespace ArcadeAI {
             }
             params[k] += step*direction
         }
-        if (!decoupled) shrinkWeights(step)
         lastGradientMagnitude = Math.sqrt(squared / totalParameters)
         batchCount = 0
     }
 
     // TRAINING
 
+    //% advanced=true
     //% group="Training"
     //% block="train AI with inputs $input expected outputs $target"
     export function train(input: string, target: string): void {
@@ -914,6 +1025,7 @@ namespace ArcadeAI {
         batchCount = 0
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI train number arrays $input target $target"
     export function trainNumbers(input: number[], target: number[]): boolean {
@@ -928,14 +1040,17 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set AI batch size $size"
     export function setBatchSize(size: number): void {
+        if (!simpleApplying) ownBatch = true
         if (!finite(size)) { fail("Invalid training setting"); return }
         flushBatch()
         batchSize = Math.max(1, Math.min(64, Math.floor(size)))
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="train AI batch example inputs $input expected outputs $target"
     export function trainBatchExample(input: string, target: string): void {
@@ -951,6 +1066,7 @@ namespace ArcadeAI {
         if (batchCount >= batchSize) flushBatch()
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="apply AI batch"
     export function flushBatch(): boolean {
@@ -961,12 +1077,14 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI current loss"
     export function getLoss(): number {
         return lastLoss
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI pending batch examples"
     export function getBatchCount(): number {
@@ -975,6 +1093,7 @@ namespace ArcadeAI {
 
     // IMAGE INPUT
 
+    //% advanced=true
     //% group="Prediction"
     //% block="convert image to AI inputs $picture width $targetWidth height $targetHeight"
     export function imageToInputs(
@@ -983,7 +1102,14 @@ namespace ArcadeAI {
         targetHeight: number
     ): string {
         let result: number[] = []
-        targetWidth = Math.max(1, Math.min(32, targetWidth))
+        if (!picture || !finite(targetWidth) || !finite(targetHeight)) {
+            fail("Invalid image or size")
+            return ""
+        }
+        targetWidth = Math.max(1, Math.min(32, Math.floor(targetWidth)))
+        targetHeight = Math.max(1, Math.min(32, Math.floor(targetHeight)))
+        // Note: pixel values are palette indexes divided by 15, not brightness.
+        // For shapes, "AI foreground pixels" or "AI sprite features" work better.
         targetHeight = Math.max(1, Math.min(32, targetHeight))
 
         for (let y = 0; y < targetHeight; y++) {
@@ -998,6 +1124,7 @@ namespace ArcadeAI {
 
     // INPUT AUGMENTATION
 
+    //% advanced=true
     //% group="Prediction"
     //% block="augment AI inputs $input noise $noise"
     export function augmentInputs(input: string, noise: number): string {
@@ -1032,24 +1159,28 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="add AI training example inputs $input target $target"
     export function addTrainingExample(input: string, target: string): boolean {
         return addExample(trainingInputs, trainingTargets, input, target)
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="add AI validation example inputs $input target $target"
     export function addValidationExample(input: string, target: string): boolean {
         return addExample(validationInputs, validationTargets, input, target)
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="add AI test example inputs $input target $target"
     export function addTestExample(input: string, target: string): boolean {
         return addExample(testInputs, testTargets, input, target)
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="clear AI datasets"
     export function clearAllDatasets(): void {
@@ -1068,24 +1199,28 @@ namespace ArcadeAI {
         testLossValue = 0
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI training example count"
     export function trainingExampleCount(): number {
         return trainingInputs.length
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI validation example count"
     export function validationExampleCount(): number {
         return validationInputs.length
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI test example count"
     export function testExampleCount(): number {
         return testInputs.length
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="train AI dataset for one epoch"
     export function trainDatasetEpoch(): number {
@@ -1099,6 +1234,7 @@ namespace ArcadeAI {
     }
 
     // Processes at most one epoch. Small slices let the game run between calls.
+    //% advanced=true
     //% group="Datasets"
     //% block="AI train up to $examples examples | epoch complete"
     //% examples.min=1 examples.defl=4
@@ -1136,10 +1272,12 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI finished epochs"
     export function epochCount(): number { return epochs }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI train slice $examples until $maxEpochs epochs or $patience stale checks"
     //% examples.defl=4 maxEpochs.defl=100 patience.defl=10
@@ -1167,6 +1305,7 @@ namespace ArcadeAI {
     }
 
     function evaluateDataset(inputs: number[][], targets: number[][]): number[] {
+        if (!inputs.length) return [0, 0]
         let total = 0
         let correct = 0
         let classes = Math.max(2, outputCount())
@@ -1189,6 +1328,7 @@ namespace ArcadeAI {
         return [total/inputs.length, correct*100/inputs.length]
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI last evaluation precision percent for class $index"
     export function precision(index: number): number {
@@ -1196,6 +1336,7 @@ namespace ArcadeAI {
         return 100*trueHits[index]/predicted[index]
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI last evaluation recall percent for class $index"
     export function recall(index: number): number {
@@ -1203,6 +1344,7 @@ namespace ArcadeAI {
         return 100*trueHits[index]/actual[index]
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="AI last evaluation F1 percent for class $index"
     export function f1(index: number): number {
@@ -1211,6 +1353,7 @@ namespace ArcadeAI {
         return p+r > 0 ? 2*p*r/(p+r) : 0
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="evaluate AI validation dataset"
     export function evaluateValidation(): number {
@@ -1225,18 +1368,21 @@ namespace ArcadeAI {
         return validationLossValue
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="get AI validation accuracy percent"
     export function getValidationAccuracy(): number {
         return validationAccuracyPercent
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="get AI validation loss"
     export function getValidationLoss(): number {
         return validationLossValue
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="evaluate AI test dataset"
     export function evaluateTest(): number {
@@ -1248,12 +1394,14 @@ namespace ArcadeAI {
         return testLossValue
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="get AI test accuracy percent"
     export function getTestAccuracy(): number {
         return testAccuracyPercent
     }
 
+    //% advanced=true
     //% group="Datasets"
     //% block="get AI test loss"
     export function getTestLoss(): number {
@@ -1262,42 +1410,51 @@ namespace ArcadeAI {
 
     // EXPERIENCE REPLAY
 
+    //% advanced=true
     //% group="Replay"
     //% block="set AI replay capacity $capacity"
     export function setReplayCapacity(capacity: number): void {
-        replayCapacity = Math.max(1, Math.min(500, capacity))
+        if (!finite(capacity)) { fail("Invalid replay capacity"); return }
+        replayCapacity = Math.max(1, Math.min(500, Math.floor(capacity)))
         while (replayInputs.length > replayCapacity) {
             replayInputs.shift()
             replayTargets.shift()
         }
     }
 
+    //% advanced=true
     //% group="Replay"
     //% block="remember AI example inputs $input target $target"
     export function rememberExample(input: string, target: string): void {
-        if (!validPair(parseValues(input), parseValues(target))) return
+        let x = parseValues(input)
+        let y = parseValues(target)
+        if (!validPair(x, y)) return
         if (replayInputs.length >= replayCapacity) {
             replayInputs.shift()
             replayTargets.shift()
         }
-        replayInputs.push(input)
-        replayTargets.push(target)
+        replayInputs.push(x)
+        replayTargets.push(y)
     }
 
+    //% advanced=true
     //% group="Replay"
     //% block="train AI from replay memory examples $amount"
     export function replayTrain(amount: number): void {
-        if (!networkReady) return
-        amount = Math.max(0, Math.min(100, amount))
+        if (!networkReady || !finite(amount) || replayInputs.length == 0) return
+        amount = Math.max(0, Math.min(100, Math.floor(amount)))
 
         for (let i = 0; i < amount; i++) {
-            if (replayInputs.length == 0) return
             let index = Math.floor(random01() * replayInputs.length)
-            trainBatchExample(replayInputs[index], replayTargets[index])
+            lastLoss = calculateGradients(replayInputs[index], replayTargets[index], -1)
+            batchCount++
+            if (batchCount >= batchSize) flushBatch()
         }
-        if (amount > 0) flushBatch()
+        activationBuffers[0] = []
+        flushBatch()
     }
 
+    //% advanced=true
     //% group="Replay"
     //% block="AI replay memory size"
     export function replaySize(): number {
@@ -1310,6 +1467,11 @@ namespace ArcadeAI {
         for (let i = 0; i < qStates.length; i++) {
             if (qStates[i] == state) return i
         }
+        // Unbounded tables eventually exhaust device memory; stop adding states.
+        if (qStates.length >= MAX_Q_STATES) {
+            fail("Reward table full; simplify the state text")
+            return -1
+        }
 
         qStates.push(state)
         activeActions.push(actions)
@@ -1319,6 +1481,7 @@ namespace ArcadeAI {
         return qStates.length - 1
     }
 
+    //% advanced=true
     //% group="Rewards"
     //% block="AI choose action in state $state actions $actions exploration $epsilon"
     export function chooseAction(
@@ -1331,6 +1494,7 @@ namespace ArcadeAI {
         epsilon = Math.max(0, Math.min(1, epsilon))
 
         let index = getStateIndex(state, actions)
+        if (index < 0) return Math.floor(random01() * actions)
         while (qValues[index].length < actions) qValues[index].push(0)
         activeActions[index] = actions
 
@@ -1343,6 +1507,7 @@ namespace ArcadeAI {
         return best
     }
 
+    //% advanced=true
     //% group="Rewards"
     //% block="AI learn reward state $state action $action reward $reward next state $nextState alpha $alpha gamma $gamma"
     export function learnReward(
@@ -1356,8 +1521,9 @@ namespace ArcadeAI {
         if (!finite(alpha) || !finite(gamma)) return
         if (action < 0 || action >= 32 || action != Math.floor(action) || !finite(reward)) return
         let current = getStateIndex(state, Math.max(4, action + 1))
-        if (action >= activeActions[current]) return
+        if (current < 0 || action >= activeActions[current]) return
         let next = getStateIndex(nextState, activeActions[current])
+        if (next < 0) return
         let actions = activeActions[next]
 
         let bestNext = qValues[next][0]
@@ -1373,6 +1539,7 @@ namespace ArcadeAI {
             oldValue + alpha * (reward + gamma * bestNext - oldValue)
     }
 
+    //% advanced=true
     //% group="Rewards"
     //% block="AI clear reward table"
     export function clearQTable(): void {
@@ -1383,24 +1550,28 @@ namespace ArcadeAI {
 
     // AUTO SAVE
 
+    //% advanced=true
     //% group="Storage"
     //% block="enable AI auto save mode $mode interval $seconds seconds"
     export function enableAutoSave(
         mode: AutoSaveMode,
         seconds: number
     ): void {
+        if (!finite(seconds)) { fail("Invalid auto save interval"); return }
         saveEnabled = true
         saveMode = mode
-        saveInterval = Math.max(1, Math.min(3600, seconds))
+        saveInterval = Math.max(1, Math.min(3600, Math.floor(seconds)))
         elapsedSeconds = 0
     }
 
+    //% advanced=true
     //% group="Storage"
     //% block="disable AI auto save"
     export function disableAutoSave(): void {
         saveEnabled = false
     }
 
+    //% advanced=true
     //% group="Storage"
     //% block="set AI save storage key $key"
     export function setStorageKey(key: string): void {
@@ -1408,8 +1579,10 @@ namespace ArcadeAI {
             fail("Choose a nonempty user key up to 45 characters")
             return
         }
-        if (storageKey != key) dirty = false
+        // A new key has nothing saved under it yet, so auto save should write.
+        if (storageKey != key) dirty = networkReady
         storageKey = key
+        lastError = ""
     }
 
     // Use the status-returning settings primitive so a failed write can be reported.
@@ -1422,12 +1595,14 @@ namespace ArcadeAI {
         return h
     }
 
+    //% advanced=true
     //% group="Storage"
     //% block="AI model save bytes"
     export function saveBytes(): number {
         return networkReady ? 8 + layers.length * 2 + totalParameters * 4 : 0
     }
 
+    //% advanced=true
     //% group="Storage"
     //% block="AI compact save bytes"
     export function compactBytes(): number {
@@ -1486,7 +1661,7 @@ namespace ArcadeAI {
     }
 
     function writeModel(packed: boolean): boolean {
-        let b = encode(packed, 7840)
+        let b = encode(packed, STORAGE_LIMIT)
         if (!b) return false
         if (storeModel(storageKey,b) != 0) return fail("Storage write failed")
         dirty = false
@@ -1494,20 +1669,24 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Storage"
     //% block="save AI now"
     export function saveAI(): boolean { return writeModel(false) }
 
+    //% advanced=true
     //% group="Storage"
     //% block="save AI compact 8 bit now"
     export function saveCompact(): boolean { return writeModel(true) }
 
+    //% advanced=true
     //% group="Storage"
     //% block="load saved AI"
     export function loadAI(): boolean {
         return decode(settings.readBuffer(storageKey))
     }
 
+    //% advanced=true
     //% group="Storage"
     //% block="AI export model text compact $compact"
     export function exportModel(compact: boolean): string {
@@ -1516,6 +1695,7 @@ namespace ArcadeAI {
         return b.toHex()
     }
 
+    //% advanced=true
     //% group="Storage"
     //% block="AI import model text $text"
     export function importModel(text: string): boolean {
@@ -1594,12 +1774,14 @@ namespace ArcadeAI {
         buildWorkspaces()
         resetBatch()
         resetOptimizerState()
+        scheduleStep = 0
         clearBestWeights()
         resetAdaptiveCounters()
         lastError = ""
         return true
     }
 
+    //% advanced=true
     //% group="Storage"
     //% block="AI has saved data"
     export function hasSavedAI(): boolean {
@@ -1608,55 +1790,63 @@ namespace ArcadeAI {
 
     // INFORMATION
 
+    //% advanced=true
     //% group="Network"
     //% block="AI is ready"
     export function isReady(): boolean {
         return networkReady
     }
 
+    //% advanced=true
     //% group="Network"
     //% block="AI input count"
     export function inputCount(): number {
         return networkReady ? layers[0] : 0
     }
 
+    //% advanced=true
     //% group="Network"
     //% block="AI output count"
     export function outputCount(): number {
         return networkReady ? layers[layers.length - 1] : 0
     }
 
+    //% advanced=true
     //% group="Network"
     //% block="AI layer count"
     export function layerCount(): number {
         return layers.length
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI optimizer step count"
     export function getOptimizerStepCount(): number {
         return optimizerStepCount
     }
 
-    let scheduleSteps = 0
-    let warmSteps = 0
-    let currentRate = 0
-
+    //% advanced=true
     //% group="Training"
     //% block="AI cosine schedule total steps $steps warmup $warmup"
     export function cosineSchedule(steps: number, warmup: number) {
-        if (!finite(steps) || !finite(warmup)) return
+        if (!simpleApplying) ownSchedule = true
+        if (!finite(steps) || !finite(warmup)) { fail("Invalid schedule"); return }
         scheduleSteps = Math.max(0,Math.floor(steps))
         warmSteps = Math.max(0,Math.min(scheduleSteps-1,Math.floor(warmup)))
+        scheduleStep = 0
+        lastError = ""
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI last effective rate"
     export function effectiveRate(): number { return currentRate }
 
+    //% advanced=true
     //% group="Training"
     //% block="configure adaptive descent minimum rate $minimum maximum rate $maximum"
     export function configureAdaptiveDescent(minimum: number, maximum: number): void {
+        if (!simpleApplying) ownAdaptive = true
         if (!finite(minimum) || !finite(maximum)) {
             fail("Invalid adaptive learning-rate limits")
             return
@@ -1674,6 +1864,7 @@ namespace ArcadeAI {
         lastError = ""
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set adaptive descent patience $checks cooldown $cooldown"
     export function setAdaptivePatience(checks: number, cooldown: number): void {
@@ -1688,6 +1879,7 @@ namespace ArcadeAI {
         lastError = ""
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="set adaptive descent increase factor $increase decrease factor $decrease"
     export function setAdaptiveFactors(increase: number, decrease: number): void {
@@ -1700,70 +1892,87 @@ namespace ArcadeAI {
         lastError = ""
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="enable adaptive descent"
     export function enableAdaptiveDescent(): void {
+        if (!simpleApplying) ownAdaptive = true
         adaptiveEnabled = true
+        // Bring the current rate inside the adaptive range now, rather than
+        // jumping (for example from 0.1 to 0.01) at the first improvement.
+        learningRate = Math.max(adaptiveMinRate, Math.min(adaptiveMaxRate, learningRate))
         resetAdaptiveCounters()
         lastError = ""
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="disable adaptive descent"
     export function disableAdaptiveDescent(): void {
+        if (!simpleApplying) ownAdaptive = true
         adaptiveEnabled = false
         adaptiveBadChecks = 0
         adaptiveCooldownLeft = 0
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI adaptive descent enabled"
     export function isAdaptiveDescentEnabled(): boolean {
         return adaptiveEnabled
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI adaptive learning rate"
     export function getAdaptiveRate(): number {
         return learningRate
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI adaptive best validation loss"
     export function getAdaptiveBestLoss(): number {
         return adaptiveBestLoss
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI adaptive improvement count"
     export function getAdaptiveImprovementCount(): number {
         return adaptiveImprovements
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI adaptive regression count"
     export function getAdaptiveRegressionCount(): number {
         return adaptiveRegressions
     }
 
+    //% advanced=true
     //% group="Training"
     //% block="AI adaptive rollback count"
     export function getAdaptiveRollbackCount(): number {
         return adaptiveRollbacks
     }
 
+    //% advanced=true
     //% group="Network"
     //% block="AI check parameter count $sizes"
     export function estimateParameters(sizes: string): number {
         return countShape(parseValues(sizes))
     }
 
+    //% advanced=true
     //% group="Network"
     //% block="AI initialize deep classifier $sizes"
     export function deepClassifier(sizes: string): boolean {
         if (!estimateParameters(sizes)) return fail("Invalid network dimensions or parameter budget")
         let automatic = saveEnabled
+        let applying = simpleApplying
         saveEnabled = false
+        simpleApplying = true
         createNetwork(sizes)
         setActivation(Activation.LeakyReLU)
         setOutputMode(OutputMode.Classification)
@@ -1781,6 +1990,9 @@ namespace ArcadeAI {
         setNormLimit(5)
         setBatchSize(8)
         cosineSchedule(0,0)
+        simpleApplying = applying
+        // Used directly as an expert preset: its AdamW choice becomes the Simple choice.
+        if (!applying) simpleOptimizer = optimizer
         saveEnabled = automatic
         markChanged()
         return true
@@ -1792,6 +2004,7 @@ namespace ArcadeAI {
         return row
     }
 
+    //% advanced=true
     //% group="Vision"
     //% block="AI sprite features $picture grid $side background $bg include colors $colors"
     export function spriteFeatures(picture: Image, side: number, bg: number, colors: boolean): number[] {
@@ -1835,6 +2048,19 @@ namespace ArcadeAI {
         return features
     }
 
+    // The network's first layer must have exactly this many inputs.
+    //% advanced=true
+    //% group="Vision"
+    //% block="AI sprite feature count grid $side include colors $colors"
+    //% side.defl=8
+    export function spriteFeatureCount(side: number, colors: boolean): number {
+        if (!finite(side) || side < 2 || side > 32 || side != Math.floor(side)) return 0
+        return 3 * side * side + (colors ? 16 : 0)
+    }
+
+    // Teaching is batched: changes reach the model after "apply AI batch"
+    // or once the batch size is reached.
+    //% advanced=true
     //% group="Vision"
     //% block="AI teach sprite $picture class $index grid $side background $bg colors $colors"
     export function teachSprite(picture: Image,index: number,side: number,bg: number,colors: boolean): boolean {
@@ -1844,6 +2070,7 @@ namespace ArcadeAI {
         return x.length>0 && trainNumbers(x,hot(index,outputCount()))
     }
 
+    //% advanced=true
     //% group="Vision"
     //% block="AI recognize sprite $picture grid $side background $bg colors $colors min probability $threshold"
     export function recognizeSprite(picture: Image,side: number,bg: number,colors: boolean,threshold: number): number {
@@ -1859,18 +2086,7 @@ namespace ArcadeAI {
         return y[index]>=threshold ? index : -1
     }
 
-    let targetNet: number[]=[]
-    let states: number[][]=[]
-    let future: number[][]=[]
-    let moves: number[]=[]
-    let rewards: number[]=[]
-    let terminals: boolean[]=[]
-    let writeAt=0
-    let capacityD=0
-    let syncPeriod=0
-    let updatesD=0
-    let gammaD=0.99
-
+    //% advanced=true
     //% group="Deep RL"
     //% block="AI clear deep replay and target"
     export function clearTransitions() {
@@ -1885,6 +2101,7 @@ namespace ArcadeAI {
         capacityD=0
     }
 
+    //% advanced=true
     //% group="Deep RL"
     //% block="AI enable Double DQN capacity $capacity discount $discount sync steps $period"
     export function enableDQN(capacity: number,discount: number,period: number): boolean {
@@ -1898,6 +2115,7 @@ namespace ArcadeAI {
         capacityD=capacity
         gammaD=discount
         syncPeriod=period
+        if (!ownTau) softTau=0
         lastError=""
         return true
     }
@@ -1908,6 +2126,7 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Deep RL"
     //% block="AI choose deep action $state exploration $epsilon"
     export function deepAction(state: number[],epsilon: number): number {
@@ -1920,6 +2139,7 @@ namespace ArcadeAI {
         return label(predictNumbers(state))
     }
 
+    //% advanced=true
     //% group="Deep RL"
     //% block="AI remember state $state action $action reward $reward next $nextState terminal $terminal"
     export function rememberTransition(state: number[],action: number,reward: number,nextState: number[],terminal: boolean): boolean {
@@ -1946,13 +2166,31 @@ namespace ArcadeAI {
         return true
     }
 
+    /**
+     * How the target network follows the main one. 0 copies it every sync period.
+     * A small value such as 0.01 moves it a little after every update, which is smoother.
+     */
+    //% advanced=true
+    //% group="Deep RL"
+    //% block="AI DQN soft target update rate $tau"
+    //% tau.defl=0.01
+    export function setSoftTargetUpdate(tau: number): void {
+        if (!finite(tau)) { fail("Invalid soft update rate"); return }
+        softTau = Math.max(0, Math.min(1, tau))
+        ownTau = true
+        lastError = ""
+    }
+
+    //% advanced=true
     //% group="Deep RL"
     //% block="AI deep replay size"
     export function transitionCount(): number { return moves.length }
 
+    //% advanced=true
     //% group="Deep RL"
     //% block="AI train Double DQN samples $samples"
     export function trainDQN(samples: number): boolean {
+        if (!capacityD || outputMode!=OutputMode.Linear || targetNet.length!=theta.length) return fail("Enable Double DQN first")
         if (!moves.length || samples<1 || samples>128 || samples!=Math.floor(samples)) return fail("Need replay and 1 to 128 samples")
         flushBatch()
         let loss=0
@@ -1970,7 +2208,8 @@ namespace ArcadeAI {
         activationBuffers[0]=[]
         applyOptimizerStep(samples)
         updatesD++
-        if (updatesD%syncPeriod==0) for (let j=0;j<theta.length;j++) targetNet[j]=theta[j]
+        if (softTau>0) for (let j=0;j<theta.length;j++) targetNet[j]+=softTau*(theta[j]-targetNet[j])
+        else if (updatesD%syncPeriod==0) for (let j=0;j<theta.length;j++) targetNet[j]=theta[j]
         lastError=""
         markChanged()
         return true
@@ -1982,6 +2221,7 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Language"
     //% block="AI new character model alphabet $alphabet context $context hidden $width"
     export function characterModel(alphabet: string,context: number,width: number): boolean {
@@ -2005,6 +2245,7 @@ namespace ArcadeAI {
             outputCount()==alphabet.length && inputCount()==alphabet.length*context
     }
 
+    //% advanced=true
     //% group="Language"
     //% block="AI train characters in $text alphabet $alphabet context $context start $start count $count"
     export function trainText(text: string,alphabet: string,context: number,start: number,count: number): boolean {
@@ -2020,6 +2261,7 @@ namespace ArcadeAI {
         return true
     }
 
+    //% advanced=true
     //% group="Language"
     //% block="AI continue $prompt alphabet $alphabet context $context characters $count temperature $temperature"
     export function generateText(prompt: string,alphabet: string,context: number,count: number,temperature: number): string {
@@ -2052,6 +2294,773 @@ namespace ArcadeAI {
         return text
     }
 
+    // =====================================================================
+    // SIMPLE BLOCKS
+    // You choose the important things: optimizer, learning speed, brain size,
+    // and how far a player plans ahead. The fiddly parts are done for you:
+    // a learning rate matched to the optimizer, batch size, gradient limits,
+    // weight decay, a set of check examples kept aside automatically, early
+    // stopping, going back to the best version, adaptive learning rate, and
+    // the whole Double DQN loop (memory, exploration, target network) for players.
+    // Everything outside this section is under "More" in the toolbox.
+    // =====================================================================
+
+    export enum LearningSpeed {
+        //% block="careful"
+        Careful,
+        //% block="normal"
+        Normal,
+        //% block="fast"
+        Fast
+    }
+
+    export enum BrainSize {
+        //% block="small"
+        Small,
+        //% block="medium"
+        Medium,
+        //% block="large"
+        Large
+    }
+
+    export enum LookAhead {
+        //% block="short (rewards now matter most)"
+        Short,
+        //% block="medium"
+        Medium,
+        //% block="long (plans far ahead)"
+        Long
+    }
+
+    let simpleOptimizer = Optimizer.Adam
+    let simpleSpeed = LearningSpeed.Normal
+    let simpleLookAhead = LookAhead.Medium
+    let simplePlayer = false
+    let simpleTaught = 0
+    let simplePracticing = false
+    let showProblems = true
+    let lastShown = ""
+    const PICTURE_GRID = 6
+
+    // Player (reinforcement learning) state.
+    let playerState: number[] = []
+    let playerAction = -1
+    let playerPendingReward = 0
+    let playerDecisions = 0
+    let playerExploreFor = 3000
+    let playerLearning = true
+    let playerGameScore = 0
+    let playerLastScore = 0
+    let playerAverage = 0
+    let playerGames = 0
+
+    // ---------------- Helpers ----------------
+
+    // Report a problem in plain words: in the console, and once on screen.
+    function simpleFail(message: string): void {
+        lastError = message
+        console.log("Arcade AI: " + message)
+        if (showProblems && message != lastShown) {
+            lastShown = message
+            control.runInParallel(function () {
+                game.showLongText("Arcade AI problem:\n" + message, DialogLayout.Bottom)
+            })
+        }
+    }
+
+    function simpleOk(): void {
+        lastError = ""
+        lastShown = ""
+    }
+
+    function wholeIn(n: number, low: number, high: number): boolean {
+        return finite(n) && n == Math.floor(n) && n >= low && n <= high
+    }
+
+    function brainReady(): boolean {
+        if (!networkReady || outputMode != OutputMode.Classification) {
+            simpleFail("Make an AI brain first with 'make AI brain' in 'on start'.")
+            return false
+        }
+        return true
+    }
+
+    function playerReady(): boolean {
+        if (!networkReady || outputMode != OutputMode.Linear || !capacityD) {
+            simpleFail("Make an AI player first with 'make AI player' in 'on start'.")
+            return false
+        }
+        return true
+    }
+
+    function inputsOk(values: number[], what: string): boolean {
+        if (!values || values.length != inputCount()) {
+            simpleFail("This AI needs exactly " + inputCount() + " " + what + " numbers, but it got " +
+                (values ? values.length : 0) + ".")
+            return false
+        }
+        for (let v of values) if (!finite(v)) {
+            simpleFail("Every " + what + " value must be a number.")
+            return false
+        }
+        return true
+    }
+
+    // Learning rates that work well for each optimizer on small networks.
+    function baseRate(method: Optimizer): number {
+        if (method == Optimizer.SGD) return 0.1
+        if (method == Optimizer.Momentum || method == Optimizer.Nesterov) return 0.03
+        if (method == Optimizer.RMSProp) return 0.005
+        if (method == Optimizer.Lion) return 0.002
+        return 0.01 // Adam and AdamW
+    }
+
+    function lookAheadValue(): number {
+        if (simpleLookAhead == LookAhead.Short) return 0.9
+        if (simpleLookAhead == LookAhead.Long) return 0.99
+        return 0.97
+    }
+
+    // Turn the simple choices into all the detailed training settings.
+    function applySimpleSettings(): void {
+        if (!networkReady) return
+        // Works for expert-built networks too: a linear network with DQN is a player.
+        simplePlayer = outputMode == OutputMode.Linear && capacityD > 0
+        let rate = baseRate(simpleOptimizer)
+        if (simpleSpeed == LearningSpeed.Careful) rate *= 0.3
+        else if (simpleSpeed == LearningSpeed.Fast) rate *= 3
+        // Reinforcement learning chases moving targets, so it needs smaller steps.
+        if (simplePlayer) rate *= 0.3
+        simpleApplying = true
+        setOptimizer(simpleOptimizer)
+        if (!ownDecay) setWeightDecay(simpleOptimizer == Optimizer.AdamW || simpleOptimizer == Optimizer.Lion ? 0.01 : 0)
+        if (!ownNorm) setNormLimit(5)
+        if (!ownClip) setGradientClip(1)
+        if (!ownSchedule) cosineSchedule(0, 0)
+        if (!ownAdaptive) {
+            if (simplePlayer) disableAdaptiveDescent()
+            else {
+                configureAdaptiveDescent(rate / 20, Math.min(1, rate * 2))
+                enableAdaptiveDescent()
+            }
+        }
+        if (!ownRate) setLearningRate(rate)
+        simpleApplying = false
+    }
+
+    // Pick layer widths for the chosen size that still fit in the save space.
+    function simpleShape(inputs: number, outputs: number, size: BrainSize, player: boolean): string {
+        let wide = Math.max(inputs, outputs)
+        // Players need a little more room: their targets keep changing.
+        let least = player ? 16 : 8
+        let first = Math.max(least, Math.min(32, 2 * wide))
+        if (size == BrainSize.Small) first = Math.max(least, Math.min(16, 2 * wide))
+        else if (size == BrainSize.Large) first = Math.max(least * 2, Math.min(64, 4 * wide))
+        let two = size == BrainSize.Large
+        let second = 0
+        while (first > 4) {
+            second = two ? Math.max(4, Math.idiv(first, 2)) : 0
+            let params = two ? first * (inputs + 1) + second * (first + 1) + outputs * (second + 1)
+                : first * (inputs + 1) + outputs * (first + 1)
+            if (4 + 6 * (two ? 4 : 3) + params <= STORAGE_LIMIT) break
+            first--
+        }
+        return two ? inputs + "," + first + "," + second + "," + outputs : inputs + "," + first + "," + outputs
+    }
+
+    function resetPlayer(): void {
+        playerState = []
+        playerAction = -1
+        playerPendingReward = 0
+        playerDecisions = 0
+        playerGameScore = 0
+        playerLastScore = 0
+        playerAverage = 0
+        playerGames = 0
+    }
+
+    function startPlayerMemory(): boolean {
+        // About 2000 memories for small inputs, fewer for big ones, to save device memory.
+        let capacity = Math.max(200, Math.min(2000, Math.floor(40000 / (2 * inputCount() + 4))))
+        if (!enableDQN(capacity, lookAheadValue(), 200)) return false
+        if (!ownTau) softTau = 0.01
+        return true
+    }
+
+    function simpleBuild(inputs: number, outputs: number, size: BrainSize, player: boolean): void {
+        simplePracticing = false
+        simplePlayer = player
+        simpleTaught = 0
+        resetPlayer()
+        simpleApplying = true
+        let built = deepClassifier(simpleShape(inputs, outputs, size, player)) && (!player || startPlayerMemory())
+        simpleApplying = false
+        if (!built) {
+            simpleFail("Could not make the AI. Try a smaller size or fewer inputs.")
+            return
+        }
+        applySimpleSettings()
+        simpleOk()
+    }
+
+    function simpleBatch(): void {
+        if (ownBatch) return
+        simpleApplying = true
+        setBatchSize(Math.max(4, Math.min(16, Math.floor(trainingInputs.length / 10))))
+        simpleApplying = false
+    }
+
+    // ---------------- Settings ----------------
+
+    /**
+     * Choose how the AI learns. You can use this before or after making the brain.
+     * Adam: a great all-rounder, start here.
+     * AdamW: like Adam, but keeps the brain simpler so it guesses better on new things.
+     * SGD: the classic, slow and steady.
+     * Momentum / Nesterov: SGD that builds up speed downhill.
+     * RMSProp: good for players and changing goals.
+     * Lion: new and light, takes small sure steps.
+     * The learning rate and other details are set to match.
+     */
+    //% group="Simple settings" weight=100
+    //% block="AI learn using $method"
+    //% method.defl=ArcadeAI.Optimizer.Adam
+    export function simpleUseOptimizer(method: Optimizer): void {
+        if (!wholeIn(method, 0, 6)) { simpleFail("Unknown optimizer."); return }
+        simpleOptimizer = method
+        applySimpleSettings()
+        simpleOk()
+    }
+
+    /**
+     * How big each learning step is. Careful is slower but steadier.
+     * Fast learns quickly but can wobble. Normal suits most games.
+     */
+    //% group="Simple settings" weight=95
+    //% block="AI learning speed $speed"
+    //% speed.defl=ArcadeAI.LearningSpeed.Normal
+    export function simpleLearningSpeed(speed: LearningSpeed): void {
+        simpleSpeed = speed
+        applySimpleSettings()
+    }
+
+    /**
+     * The learning rate the AI is using right now. It changes by itself:
+     * it goes up while the AI keeps improving and down when it gets worse.
+     */
+    //% group="Simple settings" weight=90
+    //% block="AI current learning rate"
+    export function simpleCurrentRate(): number {
+        return learningRate
+    }
+
+    /**
+     * Expert blocks under "More" (learning rate, batch size, weight decay, gradient limits,
+     * schedule, adaptive descent, soft target update) take over a setting when you use them,
+     * and the Simple blocks then leave it alone. This hands every setting back.
+     */
+    //% group="Simple settings" weight=88
+    //% block="AI let simple blocks manage all settings"
+    export function simpleManageAll(): void {
+        ownRate = false
+        ownBatch = false
+        ownDecay = false
+        ownNorm = false
+        ownClip = false
+        ownSchedule = false
+        ownAdaptive = false
+        ownTau = false
+        if (capacityD > 0 && outputMode == OutputMode.Linear) softTau = 0.01
+        applySimpleSettings()
+    }
+
+    /**
+     * How many settings you have set by hand with expert blocks (0 means Simple manages everything).
+     */
+    //% group="Simple settings" weight=87
+    //% block="AI number of hand-set settings"
+    export function simpleHandSetCount(): number {
+        let n = 0
+        if (ownRate) n++
+        if (ownBatch) n++
+        if (ownDecay) n++
+        if (ownNorm) n++
+        if (ownClip) n++
+        if (ownSchedule) n++
+        if (ownAdaptive) n++
+        if (ownTau) n++
+        return n
+    }
+
+    /**
+     * The last problem the AI had, in plain words. Empty when everything is fine.
+     */
+    //% group="Simple settings" weight=85
+    //% block="AI problem message"
+    export function simpleProblem(): string {
+        return lastError
+    }
+
+    /**
+     * Choose whether problems pop up on screen. They always appear in the console.
+     */
+    //% group="Simple settings" weight=80
+    //% block="AI show problems on screen $on"
+    //% on.shadow="toggleOnOff" on.defl=true
+    export function simpleShowProblems(on: boolean): void {
+        showProblems = on
+    }
+
+    // ---------------- Brain (learning from examples) ----------------
+
+    /**
+     * Make a new AI brain that learns from examples you give it.
+     * @param inputs how many numbers you give it each time, eg: 2
+     * @param choices how many answers it can pick from (at least 2), eg: 2
+     * @param size bigger brains can learn harder things but need more examples
+     */
+    //% group="Simple brain" weight=100
+    //% block="make AI brain with $inputs inputs and $choices choices || size $size"
+    //% inputs.defl=2 choices.defl=2 inputs.min=1 inputs.max=1024 choices.min=2 choices.max=64
+    //% size.defl=ArcadeAI.BrainSize.Medium
+    export function simpleMakeBrain(inputs: number, choices: number, size: BrainSize = BrainSize.Medium): void {
+        if (!wholeIn(inputs, 1, 1024)) { simpleFail("Inputs must be a whole number from 1 to 1024."); return }
+        if (!wholeIn(choices, 2, 64)) { simpleFail("Choices must be a whole number from 2 to 64. For yes/no, use 2."); return }
+        simpleBuild(inputs, choices, size, false)
+    }
+
+    /**
+     * Give the brain one example: these inputs should give this choice (counted from 0).
+     * Every 5th example is kept aside to check the brain fairly, on examples it never practiced.
+     */
+    //% group="Simple brain" weight=95
+    //% block="teach AI: inputs $values mean choice $choice"
+    //% values.shadow="lists_create_with" values.defl="math_number"
+    export function simpleTeach(values: number[], choice: number): void {
+        if (!brainReady() || !inputsOk(values, "input")) return
+        if (!wholeIn(choice, 0, outputCount() - 1)) {
+            simpleFail("The choice must be a whole number from 0 to " + (outputCount() - 1) + ". Choices start at 0.")
+            return
+        }
+        simpleTaught++
+        let check = simpleTaught % 5 == 0 && trainingInputs.length >= 8
+        let inputs = check ? validationInputs : trainingInputs
+        let targets = check ? validationTargets : trainingTargets
+        if (inputs.length >= 2000) { simpleFail("The AI already has 2000 examples. That is the most it can keep."); return }
+        inputs.push(cloneNumbers(values))
+        targets.push(hot(choice, outputCount()))
+        if (check) clearBestWeights()
+        else if (epochs > 0 || trainingOrder.length > 0) restartProgress()
+        simpleOk()
+    }
+
+    /**
+     * Let the brain study its examples. It stops early when it stops getting better
+     * on the check examples, and goes back to its best version. The game waits until it is done.
+     * @param rounds the most times to study every example, eg: 100
+     */
+    //% group="Simple brain" weight=90
+    //% block="AI practice up to $rounds rounds"
+    //% rounds.defl=100 rounds.min=1 rounds.max=1000
+    export function simplePractice(rounds: number): void {
+        if (!brainReady()) return
+        if (!trainingInputs.length) { simpleFail("Teach the AI some examples before it practices."); return }
+        if (!wholeIn(rounds, 1, 1000)) { simpleFail("Rounds must be a whole number from 1 to 1000."); return }
+        simpleBatch()
+        let checking = validationInputs.length > 0
+        let patience = Math.max(10, Math.floor(rounds / 4))
+        let noProgress = 0
+        for (let r = 0; r < rounds; r++) {
+            trainSlice(trainingInputs.length)
+            if (!checking) continue
+            let had = bestModelReady
+            let before = bestScore
+            evaluateValidation()
+            noProgress = !had || validationLossValue < before ? 0 : noProgress + 1
+            if (noProgress >= patience) break
+        }
+        if (checking) restoreBestWeights()
+        simpleOk()
+    }
+
+    /**
+     * Practice a little every frame while the game runs, so it never freezes.
+     * When you turn it off, the brain goes back to its best version.
+     */
+    //% group="Simple brain" weight=85
+    //% block="AI keep practicing while the game runs $on"
+    //% on.shadow="toggleOnOff" on.defl=true
+    export function simpleKeepPracticing(on: boolean): void {
+        if (on) {
+            if (!brainReady()) return
+            simpleBatch()
+        } else if (simplePracticing && validationInputs.length && bestModelReady) {
+            restoreBestWeights()
+        }
+        simplePracticing = on
+    }
+
+    /**
+     * Ask the brain which choice it thinks is right. Gives -1 if something is wrong.
+     */
+    //% group="Simple brain" weight=80
+    //% block="AI best guess for inputs $values"
+    //% values.shadow="lists_create_with" values.defl="math_number"
+    export function simpleGuess(values: number[]): number {
+        if (!brainReady() || !inputsOk(values, "input")) return -1
+        let answer = predictNumbers(values)
+        simpleOk()
+        return label(answer)
+    }
+
+    /**
+     * How sure the brain is about its best guess, from 0 to 100.
+     */
+    //% group="Simple brain" weight=75
+    //% block="how sure the AI is (0 to 100) about inputs $values"
+    //% values.shadow="lists_create_with" values.defl="math_number"
+    export function simpleSure(values: number[]): number {
+        if (!brainReady() || !inputsOk(values, "input")) return 0
+        let answer = predictNumbers(values)
+        simpleOk()
+        return Math.round(answer[label(answer)] * 100)
+    }
+
+    /**
+     * Percent right on the check examples it never practiced on. This is the fair score.
+     * Until there are enough examples for a check set, it uses the practice examples.
+     */
+    //% group="Simple brain" weight=70
+    //% block="AI score (percent right on new examples)"
+    export function simpleScore(): number {
+        if (!networkReady || outputMode != OutputMode.Classification) return 0
+        let inputs = validationInputs.length ? validationInputs : trainingInputs
+        let targets = validationInputs.length ? validationTargets : trainingTargets
+        if (!inputs.length) return 0
+        let result = evaluateDataset(inputs, targets)
+        activationBuffers[0] = []
+        return Math.round(result[1])
+    }
+
+    /**
+     * Percent right on the examples it practiced. If this is high but the
+     * normal score is low, the brain memorized instead of learning:
+     * teach more varied examples or choose a smaller brain.
+     */
+    //% group="Simple brain" weight=68
+    //% block="AI practice score (percent right on practiced examples)"
+    export function simplePracticeScore(): number {
+        if (!networkReady || outputMode != OutputMode.Classification || !trainingInputs.length) return 0
+        let result = evaluateDataset(trainingInputs, trainingTargets)
+        activationBuffers[0] = []
+        return Math.round(result[1])
+    }
+
+    /**
+     * How many examples the brain has, practice and check examples together.
+     */
+    //% group="Simple brain" weight=66
+    //% block="AI number of examples"
+    export function simpleExampleCount(): number {
+        return trainingInputs.length + validationInputs.length
+    }
+
+    /**
+     * Forget every example, but keep what the brain has learned.
+     */
+    //% group="Simple brain" weight=64
+    //% block="AI forget all examples"
+    export function simpleForgetExamples(): void {
+        simplePracticing = false
+        simpleTaught = 0
+        clearAllDatasets()
+    }
+
+    // ---------------- Pictures ----------------
+
+    function pictureReady(): boolean {
+        if (!brainReady()) return false
+        if (inputCount() != spriteFeatureCount(PICTURE_GRID, true)) {
+            simpleFail("This brain is for numbers. Use 'make AI brain that tells apart pictures' first.")
+            return false
+        }
+        return true
+    }
+
+    function pictureInputs(picture: Image): number[] {
+        if (!picture) { simpleFail("No picture was given."); return [] }
+        let x = spriteFeatures(picture, PICTURE_GRID, 0, true)
+        if (!x.length) simpleFail("The picture is empty. Draw something in it first.")
+        return x
+    }
+
+    /**
+     * Make a brain that learns to tell kinds of pictures apart, like ghosts and coins.
+     * Then teach it pictures and use "AI practice".
+     * @param kinds how many kinds of pictures, eg: 2
+     */
+    //% group="Simple pictures" weight=100
+    //% block="make AI brain that tells apart $kinds kinds of pictures || size $size"
+    //% kinds.defl=2 kinds.min=2 kinds.max=16
+    //% size.defl=ArcadeAI.BrainSize.Medium
+    export function simpleMakePictureBrain(kinds: number, size: BrainSize = BrainSize.Medium): void {
+        if (!wholeIn(kinds, 2, 16)) { simpleFail("Kinds must be a whole number from 2 to 16."); return }
+        simpleBuild(spriteFeatureCount(PICTURE_GRID, true), kinds, size, false)
+    }
+
+    /**
+     * Show the brain a picture and say which kind it is (counted from 0).
+     */
+    //% group="Simple pictures" weight=95
+    //% block="teach AI: picture $picture is kind $kind"
+    //% picture.shadow=screen_image_picker
+    export function simpleTeachPicture(picture: Image, kind: number): void {
+        if (!pictureReady()) return
+        let x = pictureInputs(picture)
+        if (x.length) simpleTeach(x, kind)
+    }
+
+    /**
+     * Ask which kind of picture this is. Gives -1 if the brain is less than
+     * half sure, or if something is wrong.
+     */
+    //% group="Simple pictures" weight=90
+    //% block="AI guess kind of picture $picture"
+    //% picture.shadow=screen_image_picker
+    export function simpleGuessPicture(picture: Image): number {
+        if (!pictureReady()) return -1
+        let x = pictureInputs(picture)
+        if (!x.length) return -1
+        let answer = predictNumbers(x)
+        let kind = label(answer)
+        simpleOk()
+        return answer[kind] >= 0.5 ? kind : -1
+    }
+
+    /**
+     * How sure the brain is about a picture, from 0 to 100.
+     */
+    //% group="Simple pictures" weight=85
+    //% block="how sure the AI is (0 to 100) about picture $picture"
+    //% picture.shadow=screen_image_picker
+    export function simpleSurePicture(picture: Image): number {
+        if (!pictureReady()) return 0
+        let x = pictureInputs(picture)
+        if (!x.length) return 0
+        let answer = predictNumbers(x)
+        simpleOk()
+        return Math.round(answer[label(answer)] * 100)
+    }
+
+    // ---------------- Player (reinforcement learning) ----------------
+
+    // Exploration starts at 100% random moves and falls to 5%.
+    function exploration(): number {
+        if (!playerLearning) return 0
+        return 1 - 0.95 * Math.min(1, playerDecisions / playerExploreFor)
+    }
+
+    function playerTrain(samples: number): void {
+        if (playerLearning && transitionCount() >= 32) trainDQN(samples)
+    }
+
+    /**
+     * Make an AI player that learns by playing, from rewards you give it.
+     * Each turn: give it what it sees, it picks an action, then reward it.
+     * @param inputs how many numbers describe what the player sees, eg: 4
+     * @param actions how many different things it can do, eg: 3
+     * @param size bigger players can learn harder games but learn slower
+     */
+    //% group="Simple player" weight=100
+    //% block="make AI player that sees $inputs numbers and has $actions actions || size $size"
+    //% inputs.defl=4 actions.defl=3 inputs.min=1 inputs.max=256 actions.min=2 actions.max=32
+    //% size.defl=ArcadeAI.BrainSize.Medium
+    export function simpleMakePlayer(inputs: number, actions: number, size: BrainSize = BrainSize.Medium): void {
+        if (!wholeIn(inputs, 1, 256)) { simpleFail("What the player sees must be a whole number of values from 1 to 256."); return }
+        if (!wholeIn(actions, 2, 32)) { simpleFail("Actions must be a whole number from 2 to 32."); return }
+        simpleBuild(inputs, actions, size, true)
+    }
+
+    /**
+     * Give the player what it sees now, and get back the action it picks (counted from 0).
+     * It learns from the last turn at the same time.
+     * Tip: keep each value roughly between -1 and 1, for example divide distances by the screen width.
+     */
+    //% group="Simple player" weight=95
+    //% block="AI player choose action seeing $state"
+    //% state.shadow="lists_create_with" state.defl="math_number"
+    export function simplePlayerChoose(state: number[]): number {
+        if (!playerReady() || !inputsOk(state, "seen")) return -1
+        if (playerLearning && playerAction >= 0) {
+            rememberTransition(playerState, playerAction, playerPendingReward, state, false)
+            playerTrain(16)
+        }
+        let action = deepAction(state, exploration())
+        playerState = cloneNumbers(state)
+        playerAction = action
+        playerPendingReward = 0
+        playerDecisions++
+        simpleOk()
+        return action
+    }
+
+    /**
+     * Reward the player for what just happened. Use positive numbers for good things
+     * and negative numbers for bad things. Rewards between -1 and 1 work best.
+     */
+    //% group="Simple player" weight=90
+    //% block="AI player reward $amount"
+    //% amount.defl=1
+    export function simplePlayerReward(amount: number): void {
+        if (!playerReady()) return
+        if (!finite(amount)) { simpleFail("The reward must be a number."); return }
+        playerPendingReward += amount
+        playerGameScore += amount
+    }
+
+    /**
+     * Tell the player the game (or round) is over, so it learns how it ended.
+     */
+    //% group="Simple player" weight=85
+    //% block="AI player game over"
+    export function simplePlayerGameOver(): void {
+        if (!playerReady()) return
+        if (playerLearning && playerAction >= 0) {
+            rememberTransition(playerState, playerAction, playerPendingReward, [], true)
+            playerTrain(32)
+        }
+        playerState = []
+        playerAction = -1
+        playerPendingReward = 0
+        playerLastScore = playerGameScore
+        playerAverage = playerGames == 0 ? playerGameScore : 0.9 * playerAverage + 0.1 * playerGameScore
+        playerGames++
+        playerGameScore = 0
+    }
+
+    /**
+     * How far ahead the player thinks. Short: it grabs rewards right away.
+     * Long: it will accept a small loss now to win a big reward later.
+     */
+    //% group="Simple player" weight=80
+    //% block="AI player looks ahead $level"
+    //% level.defl=ArcadeAI.LookAhead.Medium
+    export function simplePlayerLookAhead(level: LookAhead): void {
+        simpleLookAhead = level
+        gammaD = lookAheadValue()
+    }
+
+    /**
+     * How long the player tries random moves to discover what works.
+     * It starts fully random and slowly trusts what it learned, until only 5% of moves are random.
+     * @param decisions how many decisions to spend exploring, eg: 3000
+     */
+    //% group="Simple player" weight=75
+    //% block="AI player explores for $decisions decisions"
+    //% decisions.defl=3000 decisions.min=1
+    export function simplePlayerExploreFor(decisions: number): void {
+        if (!wholeIn(decisions, 1, 1000000)) { simpleFail("Decisions must be a whole number of at least 1."); return }
+        playerExploreFor = decisions
+    }
+
+    /**
+     * Turn off to show what the player has learned: no random moves, no more learning.
+     */
+    //% group="Simple player" weight=70
+    //% block="AI player keep learning $on"
+    //% on.shadow="toggleOnOff" on.defl=true
+    export function simplePlayerKeepLearning(on: boolean): void {
+        playerLearning = on
+    }
+
+    /**
+     * Percent of moves that are random right now, from 100 down to 5.
+     */
+    //% group="Simple player" weight=65
+    //% block="AI player exploring (percent)"
+    export function simplePlayerExploring(): number {
+        return Math.round(exploration() * 100)
+    }
+
+    /**
+     * Total reward the player got in its last game.
+     */
+    //% group="Simple player" weight=60
+    //% block="AI player last game score"
+    export function simplePlayerLastScore(): number {
+        return playerLastScore
+    }
+
+    /**
+     * Average reward over recent games. If this goes up, the player is learning.
+     */
+    //% group="Simple player" weight=55
+    //% block="AI player average game score"
+    export function simplePlayerAverageScore(): number {
+        return playerAverage
+    }
+
+    /**
+     * How many games the player has finished.
+     */
+    //% group="Simple player" weight=50
+    //% block="AI player games played"
+    export function simplePlayerGames(): number {
+        return playerGames
+    }
+
+    // ---------------- Saving ----------------
+
+    /**
+     * Save the brain or player so it remembers what it learned next time.
+     */
+    //% group="Simple saving" weight=100
+    //% block="save AI"
+    export function simpleSave(): void {
+        if (!networkReady) { simpleFail("There is no AI to save yet."); return }
+        if (!autoSave()) simpleFail("Could not save. Try a smaller brain size.")
+        else simpleOk()
+    }
+
+    /**
+     * True if an AI was saved before.
+     */
+    //% group="Simple saving" weight=95
+    //% block="AI has a saved copy"
+    export function simpleHasSaved(): boolean {
+        return settings.exists(storageKey)
+    }
+
+    /**
+     * Load the AI that was saved before. A loaded player starts with
+     * little exploring, because it has already learned.
+     */
+    //% group="Simple saving" weight=90
+    //% block="load saved AI"
+    export function simpleLoad(): void {
+        if (!settings.exists(storageKey)) { simpleFail("There is no saved AI yet. Use 'save AI' first."); return }
+        simplePracticing = false
+        simpleTaught = 0
+        if (!loadAI()) { simpleFail("The saved AI could not be loaded. It may be damaged, so make a new one."); return }
+        simplePlayer = outputMode == OutputMode.Linear && outputCount() >= 2
+        resetPlayer()
+        if (simplePlayer) {
+            simpleApplying = true
+            let ready = startPlayerMemory()
+            simpleApplying = false
+            if (!ready) { simpleFail("The saved AI could not be set up as a player."); return }
+            playerDecisions = playerExploreFor
+        }
+        applySimpleSettings()
+        simpleOk()
+    }
+
+    // Background practice for brains: a few examples per frame keeps the game smooth.
+    game.onUpdate(function () {
+        if (!simplePracticing || !networkReady || outputMode != OutputMode.Classification || !trainingInputs.length) return
+        if (trainSlice(4) && validationInputs.length) evaluateValidation()
+    })
+
     game.onUpdateInterval(1000, function () {
         if (!saveEnabled) return
 
@@ -2060,7 +3069,7 @@ namespace ArcadeAI {
             elapsedSeconds++
             if (elapsedSeconds >= saveInterval) {
                 elapsedSeconds = 0
-                saveAI()
+                autoSave()
             }
         }
     })
