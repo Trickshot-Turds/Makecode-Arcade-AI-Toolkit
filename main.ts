@@ -1,5 +1,6 @@
-// ArcadeAI 5.4.0 | Offline learning for MakeCode Arcade
-// Start with the "Simple" groups: you choose optimizer, speed, size and look-ahead;
+// ArcadeAI 5.5.0 | Offline learning for MakeCode Arcade
+// Easiest: the "Easy AI" group, about ten blocks with nothing to set up.
+// Under "More": the "Simple" groups: you choose optimizer, speed, size and look-ahead;
 // learning rates, batches, check sets, early stopping and the DQN loop are handled for you.
 // Every detailed block is under "More". Mix freely: a setting you set with an expert
 // block is left alone by the Simple blocks until "AI let simple blocks manage all settings".
@@ -9,7 +10,7 @@
 // Accuracy is returned as a percentage: 0 to 100.
 
 //% color="#3657AD" weight=85 icon="\uf126" block="Arcade AI"
-//% groups='["Simple brain", "Simple settings", "Simple pictures", "Simple player", "Simple saving", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
+//% groups='["Easy AI", "Simple brain", "Simple settings", "Simple pictures", "Simple player", "Simple saving", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
 namespace ArcadeAI {
     export enum OutputMode {
         //% block="sigmoid + mean squared error"
@@ -2522,6 +2523,7 @@ namespace ArcadeAI {
      * Lion: new and light, takes small sure steps.
      * The learning rate and other details are set to match.
      */
+    //% advanced=true
     //% group="Simple settings" weight=100
     //% block="AI learn using $method"
     //% method.defl=ArcadeAI.Optimizer.Adam
@@ -2536,6 +2538,7 @@ namespace ArcadeAI {
      * How big each learning step is. Careful is slower but steadier.
      * Fast learns quickly but can wobble. Normal suits most games.
      */
+    //% advanced=true
     //% group="Simple settings" weight=95
     //% block="AI learning speed $speed"
     //% speed.defl=ArcadeAI.LearningSpeed.Normal
@@ -2548,6 +2551,7 @@ namespace ArcadeAI {
      * The learning rate the AI is using right now. It changes by itself:
      * it goes up while the AI keeps improving and down when it gets worse.
      */
+    //% advanced=true
     //% group="Simple settings" weight=90
     //% block="AI current learning rate"
     export function simpleCurrentRate(): number {
@@ -2559,6 +2563,7 @@ namespace ArcadeAI {
      * schedule, adaptive descent, soft target update) take over a setting when you use them,
      * and the Simple blocks then leave it alone. This hands every setting back.
      */
+    //% advanced=true
     //% group="Simple settings" weight=88
     //% block="AI let simple blocks manage all settings"
     export function simpleManageAll(): void {
@@ -2577,6 +2582,7 @@ namespace ArcadeAI {
     /**
      * How many settings you have set by hand with expert blocks (0 means Simple manages everything).
      */
+    //% advanced=true
     //% group="Simple settings" weight=87
     //% block="AI number of hand-set settings"
     export function simpleHandSetCount(): number {
@@ -2595,6 +2601,7 @@ namespace ArcadeAI {
     /**
      * The last problem the AI had, in plain words. Empty when everything is fine.
      */
+    //% advanced=true
     //% group="Simple settings" weight=85
     //% block="AI problem message"
     export function simpleProblem(): string {
@@ -2604,6 +2611,7 @@ namespace ArcadeAI {
     /**
      * Choose whether problems pop up on screen. They always appear in the console.
      */
+    //% advanced=true
     //% group="Simple settings" weight=80
     //% block="AI show problems on screen $on"
     //% on.shadow="toggleOnOff" on.defl=true
@@ -2619,6 +2627,7 @@ namespace ArcadeAI {
      * @param choices how many answers it can pick from (at least 2), eg: 2
      * @param size bigger brains can learn harder things but need more examples
      */
+    //% advanced=true
     //% group="Simple brain" weight=100
     //% block="make AI brain with $inputs inputs and $choices choices || size $size"
     //% inputs.defl=2 choices.defl=2 inputs.min=1 inputs.max=1024 choices.min=2 choices.max=64
@@ -2633,6 +2642,7 @@ namespace ArcadeAI {
      * Give the brain one example: these inputs should give this choice (counted from 0).
      * Every 5th example is kept aside to check the brain fairly, on examples it never practiced.
      */
+    //% advanced=true
     //% group="Simple brain" weight=95
     //% block="teach AI: inputs $values mean choice $choice"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -2659,6 +2669,7 @@ namespace ArcadeAI {
      * on the check examples, and goes back to its best version. The game waits until it is done.
      * @param rounds the most times to study every example, eg: 100
      */
+    //% advanced=true
     //% group="Simple brain" weight=90
     //% block="AI practice up to $rounds rounds"
     //% rounds.defl=100 rounds.min=1 rounds.max=1000
@@ -2687,6 +2698,7 @@ namespace ArcadeAI {
      * Practice a little every frame while the game runs, so it never freezes.
      * When you turn it off, the brain goes back to its best version.
      */
+    //% advanced=true
     //% group="Simple brain" weight=85
     //% block="AI keep practicing while the game runs $on"
     //% on.shadow="toggleOnOff" on.defl=true
@@ -2703,6 +2715,7 @@ namespace ArcadeAI {
     /**
      * Ask the brain which choice it thinks is right. Gives -1 if something is wrong.
      */
+    //% advanced=true
     //% group="Simple brain" weight=80
     //% block="AI best guess for inputs $values"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -2716,6 +2729,7 @@ namespace ArcadeAI {
     /**
      * How sure the brain is about its best guess, from 0 to 100.
      */
+    //% advanced=true
     //% group="Simple brain" weight=75
     //% block="how sure the AI is (0 to 100) about inputs $values"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -2730,6 +2744,7 @@ namespace ArcadeAI {
      * Percent right on the check examples it never practiced on. This is the fair score.
      * Until there are enough examples for a check set, it uses the practice examples.
      */
+    //% advanced=true
     //% group="Simple brain" weight=70
     //% block="AI score (percent right on new examples)"
     export function simpleScore(): number {
@@ -2747,6 +2762,7 @@ namespace ArcadeAI {
      * normal score is low, the brain memorized instead of learning:
      * teach more varied examples or choose a smaller brain.
      */
+    //% advanced=true
     //% group="Simple brain" weight=68
     //% block="AI practice score (percent right on practiced examples)"
     export function simplePracticeScore(): number {
@@ -2759,6 +2775,7 @@ namespace ArcadeAI {
     /**
      * How many examples the brain has, practice and check examples together.
      */
+    //% advanced=true
     //% group="Simple brain" weight=66
     //% block="AI number of examples"
     export function simpleExampleCount(): number {
@@ -2768,6 +2785,7 @@ namespace ArcadeAI {
     /**
      * Forget every example, but keep what the brain has learned.
      */
+    //% advanced=true
     //% group="Simple brain" weight=64
     //% block="AI forget all examples"
     export function simpleForgetExamples(): void {
@@ -2799,6 +2817,7 @@ namespace ArcadeAI {
      * Then teach it pictures and use "AI practice".
      * @param kinds how many kinds of pictures, eg: 2
      */
+    //% advanced=true
     //% group="Simple pictures" weight=100
     //% block="make AI brain that tells apart $kinds kinds of pictures || size $size"
     //% kinds.defl=2 kinds.min=2 kinds.max=16
@@ -2811,6 +2830,7 @@ namespace ArcadeAI {
     /**
      * Show the brain a picture and say which kind it is (counted from 0).
      */
+    //% advanced=true
     //% group="Simple pictures" weight=95
     //% block="teach AI: picture $picture is kind $kind"
     //% picture.shadow=screen_image_picker
@@ -2824,6 +2844,7 @@ namespace ArcadeAI {
      * Ask which kind of picture this is. Gives -1 if the brain is less than
      * half sure, or if something is wrong.
      */
+    //% advanced=true
     //% group="Simple pictures" weight=90
     //% block="AI guess kind of picture $picture"
     //% picture.shadow=screen_image_picker
@@ -2840,6 +2861,7 @@ namespace ArcadeAI {
     /**
      * How sure the brain is about a picture, from 0 to 100.
      */
+    //% advanced=true
     //% group="Simple pictures" weight=85
     //% block="how sure the AI is (0 to 100) about picture $picture"
     //% picture.shadow=screen_image_picker
@@ -2871,6 +2893,7 @@ namespace ArcadeAI {
      * @param actions how many different things it can do, eg: 3
      * @param size bigger players can learn harder games but learn slower
      */
+    //% advanced=true
     //% group="Simple player" weight=100
     //% block="make AI player that sees $inputs numbers and has $actions actions || size $size"
     //% inputs.defl=4 actions.defl=3 inputs.min=1 inputs.max=256 actions.min=2 actions.max=32
@@ -2886,6 +2909,7 @@ namespace ArcadeAI {
      * It learns from the last turn at the same time.
      * Tip: keep each value roughly between -1 and 1, for example divide distances by the screen width.
      */
+    //% advanced=true
     //% group="Simple player" weight=95
     //% block="AI player choose action seeing $state"
     //% state.shadow="lists_create_with" state.defl="math_number"
@@ -2908,6 +2932,7 @@ namespace ArcadeAI {
      * Reward the player for what just happened. Use positive numbers for good things
      * and negative numbers for bad things. Rewards between -1 and 1 work best.
      */
+    //% advanced=true
     //% group="Simple player" weight=90
     //% block="AI player reward $amount"
     //% amount.defl=1
@@ -2921,6 +2946,7 @@ namespace ArcadeAI {
     /**
      * Tell the player the game (or round) is over, so it learns how it ended.
      */
+    //% advanced=true
     //% group="Simple player" weight=85
     //% block="AI player game over"
     export function simplePlayerGameOver(): void {
@@ -2942,6 +2968,7 @@ namespace ArcadeAI {
      * How far ahead the player thinks. Short: it grabs rewards right away.
      * Long: it will accept a small loss now to win a big reward later.
      */
+    //% advanced=true
     //% group="Simple player" weight=80
     //% block="AI player looks ahead $level"
     //% level.defl=ArcadeAI.LookAhead.Medium
@@ -2955,6 +2982,7 @@ namespace ArcadeAI {
      * It starts fully random and slowly trusts what it learned, until only 5% of moves are random.
      * @param decisions how many decisions to spend exploring, eg: 3000
      */
+    //% advanced=true
     //% group="Simple player" weight=75
     //% block="AI player explores for $decisions decisions"
     //% decisions.defl=3000 decisions.min=1
@@ -2966,6 +2994,7 @@ namespace ArcadeAI {
     /**
      * Turn off to show what the player has learned: no random moves, no more learning.
      */
+    //% advanced=true
     //% group="Simple player" weight=70
     //% block="AI player keep learning $on"
     //% on.shadow="toggleOnOff" on.defl=true
@@ -2976,6 +3005,7 @@ namespace ArcadeAI {
     /**
      * Percent of moves that are random right now, from 100 down to 5.
      */
+    //% advanced=true
     //% group="Simple player" weight=65
     //% block="AI player exploring (percent)"
     export function simplePlayerExploring(): number {
@@ -2985,6 +3015,7 @@ namespace ArcadeAI {
     /**
      * Total reward the player got in its last game.
      */
+    //% advanced=true
     //% group="Simple player" weight=60
     //% block="AI player last game score"
     export function simplePlayerLastScore(): number {
@@ -2994,6 +3025,7 @@ namespace ArcadeAI {
     /**
      * Average reward over recent games. If this goes up, the player is learning.
      */
+    //% advanced=true
     //% group="Simple player" weight=55
     //% block="AI player average game score"
     export function simplePlayerAverageScore(): number {
@@ -3003,6 +3035,7 @@ namespace ArcadeAI {
     /**
      * How many games the player has finished.
      */
+    //% advanced=true
     //% group="Simple player" weight=50
     //% block="AI player games played"
     export function simplePlayerGames(): number {
@@ -3014,8 +3047,8 @@ namespace ArcadeAI {
     /**
      * Save the brain or player so it remembers what it learned next time.
      */
-    //% group="Simple saving" weight=100
-    //% block="save AI"
+    //% group="Easy AI" weight=60
+    //% block="save what the AI learned"
     export function simpleSave(): void {
         if (!networkReady) { simpleFail("There is no AI to save yet."); return }
         if (!autoSave()) simpleFail("Could not save. Try a smaller brain size.")
@@ -3025,8 +3058,8 @@ namespace ArcadeAI {
     /**
      * True if an AI was saved before.
      */
-    //% group="Simple saving" weight=95
-    //% block="AI has a saved copy"
+    //% group="Easy AI" weight=59
+    //% block="AI has learned before"
     export function simpleHasSaved(): boolean {
         return settings.exists(storageKey)
     }
@@ -3035,8 +3068,8 @@ namespace ArcadeAI {
      * Load the AI that was saved before. A loaded player starts with
      * little exploring, because it has already learned.
      */
-    //% group="Simple saving" weight=90
-    //% block="load saved AI"
+    //% group="Easy AI" weight=58
+    //% block="load what the AI learned"
     export function simpleLoad(): void {
         if (!settings.exists(storageKey)) { simpleFail("There is no saved AI yet. Use 'save AI' first."); return }
         simplePracticing = false
@@ -3053,6 +3086,157 @@ namespace ArcadeAI {
         }
         applySimpleSettings()
         simpleOk()
+    }
+
+    // =====================================================================
+    // EASY AI: the fewest blocks possible, nothing to set up.
+    // Teach it, ask it. The brain makes itself, grows when you use a new
+    // answer, and practices by itself while the game runs.
+    // =====================================================================
+
+    let easyInputs: number[][] = []
+    let easyAnswers: number[] = []
+    let easyPictures = false
+    let easyBurstDone = false
+    let lastSure = 0
+
+    // Makes a brain that fits every example taught so far, and teaches it all of them
+    function easyRebuild(): void {
+        let most = 1
+        for (let a of easyAnswers) most = Math.max(most, a)
+        if (easyPictures) simpleMakePictureBrain(Math.max(2, most + 1))
+        else simpleMakeBrain(easyInputs[0].length, Math.max(2, most + 1))
+        if (!networkReady) return
+        for (let i = 0; i < easyInputs.length; i++) simpleTeach(easyInputs[i], easyAnswers[i])
+        simpleKeepPracticing(true)
+        easyBurstDone = false
+    }
+
+    function easyLearn(x: number[], answer: number, pictures: boolean): void {
+        let highest = pictures ? 15 : 63
+        if (!wholeIn(answer, 0, highest)) { simpleFail("The answer must be a whole number from 0 to " + highest + "."); return }
+        if (easyInputs.length) {
+            if (pictures != easyPictures) { simpleFail("Teach the AI numbers or pictures, not both in one game."); return }
+            if (x.length != easyInputs[0].length) {
+                simpleFail("Always give the AI the same amount of numbers. Before it got " + easyInputs[0].length + ", now " + x.length + ".")
+                return
+            }
+        }
+        for (let v of x) if (!finite(v)) { simpleFail("Every value must be a number."); return }
+        if (easyInputs.length >= 2000) { simpleFail("The AI already knows 2000 examples. That is the most."); return }
+        easyPictures = pictures
+        easyInputs.push(cloneNumbers(x))
+        easyAnswers.push(answer)
+        let fits = networkReady && outputMode == OutputMode.Classification && inputCount() == x.length && answer < outputCount()
+        if (fits) {
+            simpleTeach(x, answer)
+            simplePracticing = true
+        } else easyRebuild()
+        simpleOk()
+    }
+
+    function easyAnswer(x: number[]): number {
+        if (!networkReady || outputMode != OutputMode.Classification) {
+            simpleFail("Teach the AI first, with 'teach AI'.")
+            return -1
+        }
+        if (!inputsOk(x, "")) return -1
+        // the first question after teaching: a quick practice, so it already knows something
+        if (!easyBurstDone && trainingInputs.length) {
+            easyBurstDone = true
+            simplePractice(40)
+            simplePracticing = true
+        }
+        let out = predictNumbers(x)
+        let answer = label(out)
+        lastSure = Math.round(out[answer] * 100)
+        simpleOk()
+        return answer
+    }
+
+    /**
+     * Show the AI an example: these numbers have this answer.
+     * Answers are numbers too, starting at 0 (for example 0 = run, 1 = attack).
+     */
+    //% group="Easy AI" weight=100
+    //% block="teach AI: $values is answer $answer"
+    //% values.shadow="lists_create_with" values.defl="math_number"
+    export function easyTeach(values: number[], answer: number): void {
+        if (!values || !values.length) { simpleFail("Give the AI at least one number."); return }
+        easyLearn(values, answer, false)
+    }
+
+    /** The answer the AI thinks fits these numbers. -1 if it has not been taught yet. */
+    //% group="Easy AI" weight=95
+    //% block="AI answer for $values"
+    //% values.shadow="lists_create_with" values.defl="math_number"
+    export function easyAsk(values: number[]): number {
+        return easyAnswer(values)
+    }
+
+    /** Show the AI a picture and its answer, starting at 0 (for example 0 = ghost, 1 = coin). */
+    //% group="Easy AI" weight=90
+    //% block="teach AI: picture $picture is answer $answer"
+    //% picture.shadow=screen_image_picker
+    export function easyTeachPicture(picture: Image, answer: number): void {
+        if (!picture) { simpleFail("No picture was given."); return }
+        let x = spriteFeatures(picture, PICTURE_GRID, 0, true)
+        if (!x.length) { simpleFail("The picture is empty. Draw something in it first."); return }
+        easyLearn(x, answer, true)
+    }
+
+    /** The answer the AI thinks fits this picture. */
+    //% group="Easy AI" weight=85
+    //% block="AI answer for picture $picture"
+    //% picture.shadow=screen_image_picker
+    export function easyAskPicture(picture: Image): number {
+        if (!picture) { simpleFail("No picture was given."); return -1 }
+        let x = spriteFeatures(picture, PICTURE_GRID, 0, true)
+        if (!x.length) { simpleFail("The picture is empty."); return -1 }
+        return easyAnswer(x)
+    }
+
+    /** How sure the AI was about its last answer, from 0 to 100. */
+    //% group="Easy AI" weight=80
+    //% block="how sure the AI was (0 to 100)"
+    export function easySure(): number {
+        return lastSure
+    }
+
+    /**
+     * An AI that learns to play by itself. Give it what it sees as numbers,
+     * and it picks a move: 0, 1, 2... Then tell it if that was good or bad.
+     */
+    //% group="Easy AI" weight=75
+    //% block="AI pick 1 of $moves moves seeing $values"
+    //% moves.defl=3 values.shadow="lists_create_with" values.defl="math_number"
+    export function easyPick(moves: number, values: number[]): number {
+        if (!wholeIn(moves, 2, 32)) { simpleFail("The number of moves must be a whole number from 2 to 32."); return -1 }
+        if (!values || !values.length) { simpleFail("Give the AI at least one number about what it sees."); return -1 }
+        if (!networkReady || outputMode != OutputMode.Linear || !capacityD || inputCount() != values.length || outputCount() != moves)
+            simpleMakePlayer(values.length, moves)
+        return simplePlayerChoose(values)
+    }
+
+    /** That move was good. The AI will do more of it. */
+    //% group="Easy AI" weight=70
+    //% block="AI did good"
+    export function easyGood(): void {
+        simplePlayerReward(1)
+    }
+
+    /** That move was bad. The AI will do less of it. */
+    //% group="Easy AI" weight=69
+    //% block="AI did bad"
+    export function easyBad(): void {
+        simplePlayerReward(-1)
+    }
+
+    /** The round is over (won, lost or time up). The AI learns how it ended. */
+    //% group="Easy AI" weight=68
+    //% block="AI round over"
+    export function easyRoundOver(): void {
+        simplePlayerGameOver()
     }
 
     // Background practice for brains: a few examples per frame keeps the game smooth.
