@@ -1,5 +1,5 @@
-// ArcadeAI 5.5.0 | Offline learning for MakeCode Arcade
-// Easiest: the "Easy AI" group, about ten blocks with nothing to set up.
+// ArcadeAI 5.6.1 | Offline learning for MakeCode Arcade
+// Kids: the "Start here" group (short, plain words). Then the "Easy AI" group, about ten blocks with nothing to set up.
 // Under "More": the "Simple" groups: you choose optimizer, speed, size and look-ahead;
 // learning rates, batches, check sets, early stopping and the DQN loop are handled for you.
 // Every detailed block is under "More". Mix freely: a setting you set with an expert
@@ -9,8 +9,42 @@
 // Training, validation and test datasets; tabular Q-learning; Double DQN; character models
 // Accuracy is returned as a percentage: 0 to 100.
 
+enum KidAnswer {
+    //% block="yes"
+    Yes,
+    //% block="no"
+    No,
+    //% block="left"
+    Left,
+    //% block="right"
+    Right,
+    //% block="up"
+    Up,
+    //% block="down"
+    Down,
+    //% block="fight"
+    Fight,
+    //% block="run"
+    Run,
+    //% block="hide"
+    Hide,
+    //% block="star"
+    Star,
+    //% block="heart"
+    Heart,
+    //% block="coin"
+    Coin
+}
+
+enum KidGoal {
+    //% block="catch"
+    Catch,
+    //% block="run from"
+    RunFrom
+}
+
 //% color="#3657AD" weight=85 icon="\uf126" block="Arcade AI"
-//% groups='["Easy AI", "Simple brain", "Simple settings", "Simple pictures", "Simple player", "Simple saving", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
+//% groups='["Start here", "Easy AI", "Simple brain", "Simple settings", "Simple pictures", "Simple player", "Simple saving", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
 namespace ArcadeAI {
     export enum OutputMode {
         //% block="sigmoid + mean squared error"
@@ -3047,6 +3081,7 @@ namespace ArcadeAI {
     /**
      * Save the brain or player so it remembers what it learned next time.
      */
+    //% advanced=true
     //% group="Easy AI" weight=60
     //% block="save what the AI learned"
     export function simpleSave(): void {
@@ -3058,6 +3093,7 @@ namespace ArcadeAI {
     /**
      * True if an AI was saved before.
      */
+    //% advanced=true
     //% group="Easy AI" weight=59
     //% block="AI has learned before"
     export function simpleHasSaved(): boolean {
@@ -3068,6 +3104,7 @@ namespace ArcadeAI {
      * Load the AI that was saved before. A loaded player starts with
      * little exploring, because it has already learned.
      */
+    //% advanced=true
     //% group="Easy AI" weight=58
     //% block="load what the AI learned"
     export function simpleLoad(): void {
@@ -3086,6 +3123,132 @@ namespace ArcadeAI {
         }
         applySimpleSettings()
         simpleOk()
+    }
+
+    // =====================================================================
+    // START HERE: for kids. Short, plain words.
+    // =====================================================================
+
+    let kidAi: Sprite = null
+    let kidTarget: Sprite = null
+    let kidChase = true
+    let kidLastDist = -1
+    let kidSteps = 0
+    let kidRunning = false
+
+    /** A menu of answers in words, so nobody has to remember what 0 or 1 means. */
+    function kidValue(answer: KidAnswer): number {
+        return answer
+    }
+
+    /** Show the AI an example. */
+    //% group="Start here" weight=100
+    //% block="AI learn $values is $answer"
+    //% values.shadow="lists_create_with" values.defl="math_number"
+    export function kidLearn(values: number[], answer: KidAnswer): void {
+        easyTeach(values, kidValue(answer))
+    }
+
+    /** Does the AI think this? */
+    //% group="Start here" weight=95
+    //% block="AI thinks $values is $answer"
+    //% values.shadow="lists_create_with" values.defl="math_number"
+    export function kidThinks(values: number[], answer: KidAnswer): boolean {
+        return easyAsk(values) == kidValue(answer)
+    }
+
+    /** Show the AI a picture. */
+    //% group="Start here" weight=90
+    //% block="AI learn picture $picture is $answer"
+    //% picture.shadow=screen_image_picker
+    export function kidLearnPicture(picture: Image, answer: KidAnswer): void {
+        easyTeachPicture(picture, kidValue(answer))
+    }
+
+    /** Does the AI think this picture is that? */
+    //% group="Start here" weight=85
+    //% block="AI thinks picture $picture is $answer"
+    //% picture.shadow=screen_image_picker
+    export function kidThinksPicture(picture: Image, answer: KidAnswer): boolean {
+        return easyAskPicture(picture) == kidValue(answer)
+    }
+
+    /**
+     * This sprite learns by itself to catch (or run from) another sprite.
+     * Put it in "on start" and watch: it is clumsy at first and gets better.
+     */
+    //% group="Start here" weight=80
+    //% block="$ai learns to $goal $target"
+    //% ai.shadow=variables_get ai.defl=mySprite
+    //% target.shadow=variables_get target.defl=otherSprite
+    export function kidPlayer(ai: Sprite, goal: KidGoal, target: Sprite): void {
+        if (!ai || !target) { simpleFail("Pick two sprites."); return }
+        kidAi = ai
+        kidTarget = target
+        kidChase = goal == KidGoal.Catch
+        kidLastDist = -1
+        kidSteps = 0
+        ai.setStayInScreen(true)
+        // catching and escaping are about the next few steps: a short look-ahead learns them fastest
+        simplePlayerLookAhead(LookAhead.Short)
+        simpleMakePlayer(4, 5)
+        simplePlayerExploreFor(1200)
+        if (!kidRunning) {
+            kidRunning = true
+            game.onUpdateInterval(100, kidStep)
+        }
+    }
+
+    /** Good job! The AI does that more. */
+    //% group="Start here" weight=75
+    //% block="AI good"
+    export function kidGood(): void {
+        if (capacityD) simplePlayerReward(1)
+    }
+
+    /** No! The AI does that less. */
+    //% group="Start here" weight=74
+    //% block="AI bad"
+    export function kidBad(): void {
+        if (capacityD) simplePlayerReward(-1)
+    }
+
+    /** Keep what the AI learned for next time. */
+    //% group="Start here" weight=70
+    //% block="AI save"
+    export function kidSave(): void {
+        simpleSave()
+    }
+
+    /** Bring back what the AI learned last time. */
+    //% group="Start here" weight=69
+    //% block="AI load"
+    export function kidLoad(): void {
+        if (settings.exists(storageKey)) simpleLoad()
+    }
+
+    // Ten times a second: look, get rewarded for getting closer (or further), move
+    function kidStep() {
+        if (!kidAi || !kidTarget || !capacityD) return
+        const w = scene.screenWidth(), h = scene.screenHeight()
+        const dx = (kidTarget.x - kidAi.x) / w, dy = (kidTarget.y - kidAi.y) / h
+        const dist = Math.sqrt(dx * dx + dy * dy)
+        if (kidLastDist >= 0) simplePlayerReward((kidLastDist - dist) * 5 * (kidChase ? 1 : -1))
+        kidLastDist = dist
+        kidSteps++
+        if (kidAi.overlapsWith(kidTarget) || kidSteps > 300) {
+            if (kidAi.overlapsWith(kidTarget)) simplePlayerReward(kidChase ? 1 : -1)
+            simplePlayerGameOver()
+            // a new round: the AI sprite starts somewhere else
+            kidAi.setPosition(randint(10, w - 10), randint(10, h - 10))
+            kidLastDist = -1
+            kidSteps = 0
+            return
+        }
+        const move = simplePlayerChoose([dx, dy, kidAi.x / w - 0.5, kidAi.y / h - 0.5])
+        const speed = 60
+        kidAi.vx = move == 1 ? -speed : (move == 2 ? speed : 0)
+        kidAi.vy = move == 3 ? -speed : (move == 4 ? speed : 0)
     }
 
     // =====================================================================
@@ -3158,6 +3321,7 @@ namespace ArcadeAI {
      * Show the AI an example: these numbers have this answer.
      * Answers are numbers too, starting at 0 (for example 0 = run, 1 = attack).
      */
+    //% advanced=true
     //% group="Easy AI" weight=100
     //% block="teach AI: $values is answer $answer"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -3167,6 +3331,7 @@ namespace ArcadeAI {
     }
 
     /** The answer the AI thinks fits these numbers. -1 if it has not been taught yet. */
+    //% advanced=true
     //% group="Easy AI" weight=95
     //% block="AI answer for $values"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -3175,6 +3340,7 @@ namespace ArcadeAI {
     }
 
     /** Show the AI a picture and its answer, starting at 0 (for example 0 = ghost, 1 = coin). */
+    //% advanced=true
     //% group="Easy AI" weight=90
     //% block="teach AI: picture $picture is answer $answer"
     //% picture.shadow=screen_image_picker
@@ -3186,6 +3352,7 @@ namespace ArcadeAI {
     }
 
     /** The answer the AI thinks fits this picture. */
+    //% advanced=true
     //% group="Easy AI" weight=85
     //% block="AI answer for picture $picture"
     //% picture.shadow=screen_image_picker
@@ -3197,6 +3364,7 @@ namespace ArcadeAI {
     }
 
     /** How sure the AI was about its last answer, from 0 to 100. */
+    //% advanced=true
     //% group="Easy AI" weight=80
     //% block="how sure the AI was (0 to 100)"
     export function easySure(): number {
@@ -3207,6 +3375,7 @@ namespace ArcadeAI {
      * An AI that learns to play by itself. Give it what it sees as numbers,
      * and it picks a move: 0, 1, 2... Then tell it if that was good or bad.
      */
+    //% advanced=true
     //% group="Easy AI" weight=75
     //% block="AI pick 1 of $moves moves seeing $values"
     //% moves.defl=3 values.shadow="lists_create_with" values.defl="math_number"
@@ -3219,6 +3388,7 @@ namespace ArcadeAI {
     }
 
     /** That move was good. The AI will do more of it. */
+    //% advanced=true
     //% group="Easy AI" weight=70
     //% block="AI did good"
     export function easyGood(): void {
@@ -3226,6 +3396,7 @@ namespace ArcadeAI {
     }
 
     /** That move was bad. The AI will do less of it. */
+    //% advanced=true
     //% group="Easy AI" weight=69
     //% block="AI did bad"
     export function easyBad(): void {
@@ -3233,6 +3404,7 @@ namespace ArcadeAI {
     }
 
     /** The round is over (won, lost or time up). The AI learns how it ended. */
+    //% advanced=true
     //% group="Easy AI" weight=68
     //% block="AI round over"
     export function easyRoundOver(): void {
