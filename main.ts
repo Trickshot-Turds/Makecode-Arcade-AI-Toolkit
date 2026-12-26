@@ -1,5 +1,5 @@
-// ArcadeAI 5.7.2 | Offline learning for MakeCode Arcade
-// Many AIs at once ("use AI named"), teams of brains that vote (ensembles) and random forests.
+// ArcadeAI 5.8.0 | Offline learning for MakeCode Arcade
+// Graphs: watch an AI learn on screen. Many AIs at once ("use AI named"), teams of brains that vote (ensembles) and random forests.
 // Kids: the "Start here" group (short, plain words). Under "More": only the expert blocks.
 // The older "Easy AI" and "Simple" blocks are hidden from the toolbox but still work: you choose optimizer, speed, size and look-ahead;
 // learning rates, batches, check sets, early stopping and the DQN loop are handled for you.
@@ -44,8 +44,32 @@ enum KidGoal {
     RunFrom
 }
 
+enum GraphKind {
+    //% block="learning (mistakes going down)"
+    Loss,
+    //% block="score (percent right)"
+    Score,
+    //% block="player game score"
+    Player,
+    //% block="how sure"
+    Sure,
+    //% block="my own numbers"
+    Custom
+}
+
+enum GraphCorner {
+    //% block="top right"
+    TopRight,
+    //% block="top left"
+    TopLeft,
+    //% block="bottom right"
+    BottomRight,
+    //% block="bottom left"
+    BottomLeft
+}
+
 //% color="#3657AD" weight=85 icon="\uf126" block="Arcade AI"
-//% groups='["Start here", "Many AIs", "Teams and forests", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
+//% groups='["Start here", "Graphs", "Many AIs", "Teams and forests", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
 namespace ArcadeAI {
     export enum OutputMode {
         //% block="sigmoid + mean squared error"
@@ -4161,6 +4185,186 @@ namespace ArcadeAI {
     //% group="Teams and forests" weight=81
     export function newForest(trees: number): AIForest {
         return new AIForest(Math.max(1, Math.min(500, Math.floor(trees) || 50)))
+    }
+
+    // =====================================================================
+    // GRAPHS: watch an AI learn, in a corner of the screen
+    // =====================================================================
+
+    const GRAPH_POINTS = 80
+    let graphOn = false
+    let graphKind = GraphKind.Score
+    let graphData: number[] = []
+    let graphSlot: AISlot = null
+    let graphCorner = GraphCorner.TopRight
+    let graphBig = false
+    let graphTitle = ""
+    let graphPainting = false
+    // the graph keeps its whole history: when it is full, pairs of points
+    // become one, and new points are taken half as often
+    let graphEvery = 1
+    let graphTick = 0
+
+    function graphPush(value: number): void {
+        graphData.push(value)
+        if (graphData.length < GRAPH_POINTS) return
+        const half: number[] = []
+        for (let i = 0; i < graphData.length; i += 2)
+            half.push(i + 1 < graphData.length ? (graphData[i] + graphData[i + 1]) / 2 : graphData[i])
+        graphData = half
+        graphEvery *= 2
+    }
+
+    function startGraphs(): void {
+        if (graphPainting) return
+        graphPainting = true
+        game.onPaint(paintGraph)
+        game.onUpdateInterval(500, sampleGraph)
+    }
+
+    /**
+     * Shows a live graph of the AI in use: how it learns, its score,
+     * how a player is doing, or how sure it is. It shows everything from
+     * the start (left) until now (right).
+     */
+    //% group="Graphs" weight=100
+    //% block="show graph of $kind"
+    export function showGraph(kind: GraphKind): void {
+        startGraphs()
+        ensureSlots()
+        graphSlot = currentSlot
+        graphKind = kind
+        graphData = []
+        graphEvery = 1
+        graphTick = 0
+        graphOn = true
+        if (kind == GraphKind.Loss) graphTitle = "mistakes"
+        else if (kind == GraphKind.Score) graphTitle = "score %"
+        else if (kind == GraphKind.Player) graphTitle = "game score"
+        else if (kind == GraphKind.Sure) graphTitle = "sure %"
+        else graphTitle = "my graph"
+    }
+
+    /** Puts your own number on the graph, for example the score of each round. */
+    //% group="Graphs" weight=95
+    //% block="add $value to graph"
+    export function graphAdd(value: number): void {
+        if (!finite(value)) return
+        startGraphs()
+        if (!graphOn || graphKind != GraphKind.Custom) {
+            graphKind = GraphKind.Custom
+            graphData = []
+            graphEvery = 1
+            graphTitle = "my graph"
+            graphOn = true
+        }
+        graphPush(value)
+    }
+
+    /** The words at the top of the graph. */
+    //% group="Graphs" weight=90
+    //% block="graph title $title"
+    //% title.defl="score"
+    export function graphTitleSet(title: string): void {
+        graphTitle = title || ""
+    }
+
+    /** Where the graph is, and how big. */
+    //% group="Graphs" weight=85
+    //% block="put graph $corner || big $big"
+    //% big.shadow=toggleOnOff
+    export function graphPlace(corner: GraphCorner, big?: boolean): void {
+        graphCorner = corner
+        graphBig = !!big
+    }
+
+    //% group="Graphs" weight=80
+    //% block="hide graph"
+    export function hideGraph(): void {
+        graphOn = false
+    }
+
+    /** Empties the graph; it starts again from now. */
+    //% group="Graphs" weight=75
+    //% block="clear graph"
+    export function clearGraph(): void {
+        graphData = []
+        graphEvery = 1
+        graphTick = 0
+    }
+
+    // Twice a second, the AI the graph follows gives a new point
+    function sampleGraph(): void {
+        if (!graphOn || graphKind == GraphKind.Custom || !graphSlot) return
+        graphTick++
+        if (graphTick % graphEvery != 0) return
+        const home = currentSlot
+        switchTo(graphSlot)
+        let value = 0
+        let ok = networkReady
+        if (graphKind == GraphKind.Loss) value = lastLoss
+        else if (graphKind == GraphKind.Score) {
+            if (outputMode == OutputMode.Linear) value = playerAverage
+            else if (validationInputs.length && bestModelReady) value = validationAccuracyPercent
+            else if (trainingInputs.length) {
+                const n = Math.min(200, trainingInputs.length)
+                value = evaluateDataset(trainingInputs.slice(0, n), trainingTargets.slice(0, n))[1]
+                activationBuffers[0] = []
+            } else ok = false
+        }
+        else if (graphKind == GraphKind.Player) value = playerAverage
+        else value = lastSure
+        switchTo(home)
+        if (!ok || !finite(value)) return
+        graphPush(value)
+    }
+
+    function shortNumber(v: number): string {
+        if (Math.abs(v) >= 100) return "" + Math.round(v)
+        if (Math.abs(v) >= 10) return "" + Math.round(v * 10) / 10
+        return "" + Math.round(v * 100) / 100
+    }
+
+    function paintGraph(): void {
+        if (!graphOn) return
+        const w = graphBig ? 104 : 66
+        const h = graphBig ? 64 : 42
+        const left = graphCorner == GraphCorner.TopLeft || graphCorner == GraphCorner.BottomLeft
+        const top = graphCorner == GraphCorner.TopLeft || graphCorner == GraphCorner.TopRight
+        const x = left ? 2 : screen.width - w - 2
+        const y = top ? 2 : screen.height - h - 2
+        screen.fillRect(x, y, w, h, 15)
+        screen.drawRect(x, y, w, h, 11)
+        screen.print(graphTitle, x + 3, y + 3, 1, image.font5)
+        const n = graphData.length
+        if (n) {
+            const last = shortNumber(graphData[n - 1])
+            screen.print(last, x + w - 3 - last.length * 6, y + 3, 5, image.font5)
+        }
+        // the drawing area
+        const ax = x + 3, ay = y + 11, aw = w - 6, ah = h - 14
+        let low = 1e30, high = -1e30
+        for (const v of graphData) { low = Math.min(low, v); high = Math.max(high, v) }
+        if (graphKind == GraphKind.Score || graphKind == GraphKind.Sure) { low = 0; high = 100 }
+        if (!n) { low = 0; high = 1 }
+        if (high - low < 0.000001) { high += 0.5; low -= 0.5 }
+        // a line at zero, when the numbers go below and above it
+        if (low < 0 && high > 0) {
+            const zy = ay + ah - Math.round((0 - low) / (high - low) * ah)
+            screen.drawLine(ax, zy, ax + aw, zy, 12)
+        }
+        const color = graphKind == GraphKind.Loss ? 2 : graphKind == GraphKind.Player ? 5 : graphKind == GraphKind.Custom ? 9 : 7
+        let px = -1, py = -1
+        for (let i = 0; i < n; i++) {
+            // from the start (left) to now (right)
+            const gx = ax + Math.round(i * aw / Math.max(1, n - 1))
+            const gy = ay + ah - Math.round((graphData[i] - low) / (high - low) * ah)
+            if (px >= 0) screen.drawLine(px, py, gx, gy, color)
+            else screen.setPixel(gx, gy, color)
+            px = gx
+            py = gy
+        }
+        if (n < 2) screen.print(n ? "" : "waiting...", ax + 2, ay + Math.idiv(ah, 2) - 2, 11, image.font5)
     }
 
     // =====================================================================
