@@ -1,6 +1,7 @@
-// ArcadeAI 5.6.1 | Offline learning for MakeCode Arcade
-// Kids: the "Start here" group (short, plain words). Then the "Easy AI" group, about ten blocks with nothing to set up.
-// Under "More": the "Simple" groups: you choose optimizer, speed, size and look-ahead;
+// ArcadeAI 5.7.1 | Offline learning for MakeCode Arcade
+// Many AIs at once ("use AI named"), teams of brains that vote (ensembles) and random forests.
+// Kids: the "Start here" group (short, plain words). Under "More": only the expert blocks.
+// The older "Easy AI" and "Simple" blocks are hidden from the toolbox but still work: you choose optimizer, speed, size and look-ahead;
 // learning rates, batches, check sets, early stopping and the DQN loop are handled for you.
 // Every detailed block is under "More". Mix freely: a setting you set with an expert
 // block is left alone by the Simple blocks until "AI let simple blocks manage all settings".
@@ -44,7 +45,7 @@ enum KidGoal {
 }
 
 //% color="#3657AD" weight=85 icon="\uf126" block="Arcade AI"
-//% groups='["Start here", "Easy AI", "Simple brain", "Simple settings", "Simple pictures", "Simple player", "Simple saving", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
+//% groups='["Start here", "Many AIs", "Teams and forests", "Network", "Training", "Datasets", "Prediction", "Vision", "Replay", "Rewards", "Deep RL", "Language", "Storage"]'
 namespace ArcadeAI {
     export enum OutputMode {
         //% block="sigmoid + mean squared error"
@@ -107,6 +108,8 @@ namespace ArcadeAI {
     let softTau = 0
 
     const MAX_Q_STATES = 4000
+    // the most examples one dataset, AI, team or forest keeps
+    const MAX_EXAMPLES = 10000
 
     // When an expert block sets one of these by hand, the Simple blocks stop
     // changing it. "AI let simple blocks manage settings" hands control back.
@@ -1182,7 +1185,7 @@ namespace ArcadeAI {
         input: string,
         target: string
     ): boolean {
-        if (!networkReady || inputs.length >= 2000) return fail("Create the network first, up to 2000 examples per dataset")
+        if (!networkReady || inputs.length >= MAX_EXAMPLES) return fail("Create the network first, up to " + MAX_EXAMPLES + " examples per dataset")
         let x = parseValues(input)
         let y = parseValues(target)
         if (!validPair(x, y)) return false
@@ -2140,7 +2143,7 @@ namespace ArcadeAI {
     //% group="Deep RL"
     //% block="AI enable Double DQN capacity $capacity discount $discount sync steps $period"
     export function enableDQN(capacity: number,discount: number,period: number): boolean {
-        if (!networkReady || outputCount()<2 || capacity<1 || capacity>8192 || capacity!=Math.floor(capacity) ||
+        if (!networkReady || outputCount()<2 || capacity<1 || capacity>50000 || capacity!=Math.floor(capacity) ||
             !finite(discount) || discount<0 || discount>1 || !finite(period) || period<1 || period!=Math.floor(period))
             return fail("Check model, actions, capacity, discount and sync period")
         flushBatch()
@@ -2355,7 +2358,9 @@ namespace ArcadeAI {
         //% block="medium"
         Medium,
         //% block="large"
-        Large
+        Large,
+        //% block="huge (too big to save)"
+        Huge
     }
 
     export enum LookAhead {
@@ -2475,7 +2480,8 @@ namespace ArcadeAI {
         if (!ownAdaptive) {
             if (simplePlayer) disableAdaptiveDescent()
             else {
-                configureAdaptiveDescent(rate / 20, Math.min(1, rate * 2))
+                // the speed may drop to a third, not lower: a lower floor stalled learning on noisy checks
+                configureAdaptiveDescent(rate / 3, Math.min(1, rate * 2))
                 enableAdaptiveDescent()
             }
         }
@@ -2486,11 +2492,16 @@ namespace ArcadeAI {
     // Pick layer widths for the chosen size that still fit in the save space.
     function simpleShape(inputs: number, outputs: number, size: BrainSize, player: boolean): string {
         let wide = Math.max(inputs, outputs)
-        // Players need a little more room: their targets keep changing.
-        let least = player ? 16 : 8
+        // Wide enough to learn curved shapes (8 was too few); small stays smaller.
+        let least = player ? 16 : (size == BrainSize.Small ? 16 : 32)
         let first = Math.max(least, Math.min(32, 2 * wide))
         if (size == BrainSize.Small) first = Math.max(least, Math.min(16, 2 * wide))
         else if (size == BrainSize.Large) first = Math.max(least * 2, Math.min(64, 4 * wide))
+        // huge: three wide layers and no limit from the save space
+        if (size == BrainSize.Huge) {
+            first = Math.max(64, Math.min(256, 8 * wide))
+            return inputs + "," + first + "," + first + "," + Math.idiv(first, 2) + "," + outputs
+        }
         let two = size == BrainSize.Large
         let second = 0
         while (first > 4) {
@@ -2515,8 +2526,8 @@ namespace ArcadeAI {
     }
 
     function startPlayerMemory(): boolean {
-        // About 2000 memories for small inputs, fewer for big ones, to save device memory.
-        let capacity = Math.max(200, Math.min(2000, Math.floor(40000 / (2 * inputCount() + 4))))
+        // Up to 10000 memories for small inputs, fewer for big ones
+        let capacity = Math.max(500, Math.min(10000, Math.floor(400000 / (2 * inputCount() + 4))))
         if (!enableDQN(capacity, lookAheadValue(), 200)) return false
         if (!ownTau) softTau = 0.01
         return true
@@ -2557,7 +2568,7 @@ namespace ArcadeAI {
      * Lion: new and light, takes small sure steps.
      * The learning rate and other details are set to match.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple settings" weight=100
     //% block="AI learn using $method"
     //% method.defl=ArcadeAI.Optimizer.Adam
@@ -2572,7 +2583,7 @@ namespace ArcadeAI {
      * How big each learning step is. Careful is slower but steadier.
      * Fast learns quickly but can wobble. Normal suits most games.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple settings" weight=95
     //% block="AI learning speed $speed"
     //% speed.defl=ArcadeAI.LearningSpeed.Normal
@@ -2585,7 +2596,7 @@ namespace ArcadeAI {
      * The learning rate the AI is using right now. It changes by itself:
      * it goes up while the AI keeps improving and down when it gets worse.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple settings" weight=90
     //% block="AI current learning rate"
     export function simpleCurrentRate(): number {
@@ -2597,7 +2608,7 @@ namespace ArcadeAI {
      * schedule, adaptive descent, soft target update) take over a setting when you use them,
      * and the Simple blocks then leave it alone. This hands every setting back.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple settings" weight=88
     //% block="AI let simple blocks manage all settings"
     export function simpleManageAll(): void {
@@ -2616,7 +2627,7 @@ namespace ArcadeAI {
     /**
      * How many settings you have set by hand with expert blocks (0 means Simple manages everything).
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple settings" weight=87
     //% block="AI number of hand-set settings"
     export function simpleHandSetCount(): number {
@@ -2635,7 +2646,7 @@ namespace ArcadeAI {
     /**
      * The last problem the AI had, in plain words. Empty when everything is fine.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple settings" weight=85
     //% block="AI problem message"
     export function simpleProblem(): string {
@@ -2645,7 +2656,7 @@ namespace ArcadeAI {
     /**
      * Choose whether problems pop up on screen. They always appear in the console.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple settings" weight=80
     //% block="AI show problems on screen $on"
     //% on.shadow="toggleOnOff" on.defl=true
@@ -2661,7 +2672,7 @@ namespace ArcadeAI {
      * @param choices how many answers it can pick from (at least 2), eg: 2
      * @param size bigger brains can learn harder things but need more examples
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=100
     //% block="make AI brain with $inputs inputs and $choices choices || size $size"
     //% inputs.defl=2 choices.defl=2 inputs.min=1 inputs.max=1024 choices.min=2 choices.max=64
@@ -2676,7 +2687,7 @@ namespace ArcadeAI {
      * Give the brain one example: these inputs should give this choice (counted from 0).
      * Every 5th example is kept aside to check the brain fairly, on examples it never practiced.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=95
     //% block="teach AI: inputs $values mean choice $choice"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -2690,7 +2701,7 @@ namespace ArcadeAI {
         let check = simpleTaught % 5 == 0 && trainingInputs.length >= 8
         let inputs = check ? validationInputs : trainingInputs
         let targets = check ? validationTargets : trainingTargets
-        if (inputs.length >= 2000) { simpleFail("The AI already has 2000 examples. That is the most it can keep."); return }
+        if (inputs.length >= MAX_EXAMPLES) { simpleFail("The AI already has " + MAX_EXAMPLES + " examples. That is the most it can keep."); return }
         inputs.push(cloneNumbers(values))
         targets.push(hot(choice, outputCount()))
         if (check) clearBestWeights()
@@ -2703,7 +2714,7 @@ namespace ArcadeAI {
      * on the check examples, and goes back to its best version. The game waits until it is done.
      * @param rounds the most times to study every example, eg: 100
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=90
     //% block="AI practice up to $rounds rounds"
     //% rounds.defl=100 rounds.min=1 rounds.max=1000
@@ -2732,7 +2743,7 @@ namespace ArcadeAI {
      * Practice a little every frame while the game runs, so it never freezes.
      * When you turn it off, the brain goes back to its best version.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=85
     //% block="AI keep practicing while the game runs $on"
     //% on.shadow="toggleOnOff" on.defl=true
@@ -2749,7 +2760,7 @@ namespace ArcadeAI {
     /**
      * Ask the brain which choice it thinks is right. Gives -1 if something is wrong.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=80
     //% block="AI best guess for inputs $values"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -2763,7 +2774,7 @@ namespace ArcadeAI {
     /**
      * How sure the brain is about its best guess, from 0 to 100.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=75
     //% block="how sure the AI is (0 to 100) about inputs $values"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -2778,7 +2789,7 @@ namespace ArcadeAI {
      * Percent right on the check examples it never practiced on. This is the fair score.
      * Until there are enough examples for a check set, it uses the practice examples.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=70
     //% block="AI score (percent right on new examples)"
     export function simpleScore(): number {
@@ -2796,7 +2807,7 @@ namespace ArcadeAI {
      * normal score is low, the brain memorized instead of learning:
      * teach more varied examples or choose a smaller brain.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=68
     //% block="AI practice score (percent right on practiced examples)"
     export function simplePracticeScore(): number {
@@ -2809,7 +2820,7 @@ namespace ArcadeAI {
     /**
      * How many examples the brain has, practice and check examples together.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=66
     //% block="AI number of examples"
     export function simpleExampleCount(): number {
@@ -2819,7 +2830,7 @@ namespace ArcadeAI {
     /**
      * Forget every example, but keep what the brain has learned.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple brain" weight=64
     //% block="AI forget all examples"
     export function simpleForgetExamples(): void {
@@ -2851,7 +2862,7 @@ namespace ArcadeAI {
      * Then teach it pictures and use "AI practice".
      * @param kinds how many kinds of pictures, eg: 2
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple pictures" weight=100
     //% block="make AI brain that tells apart $kinds kinds of pictures || size $size"
     //% kinds.defl=2 kinds.min=2 kinds.max=16
@@ -2864,7 +2875,7 @@ namespace ArcadeAI {
     /**
      * Show the brain a picture and say which kind it is (counted from 0).
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple pictures" weight=95
     //% block="teach AI: picture $picture is kind $kind"
     //% picture.shadow=screen_image_picker
@@ -2878,7 +2889,7 @@ namespace ArcadeAI {
      * Ask which kind of picture this is. Gives -1 if the brain is less than
      * half sure, or if something is wrong.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple pictures" weight=90
     //% block="AI guess kind of picture $picture"
     //% picture.shadow=screen_image_picker
@@ -2895,7 +2906,7 @@ namespace ArcadeAI {
     /**
      * How sure the brain is about a picture, from 0 to 100.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple pictures" weight=85
     //% block="how sure the AI is (0 to 100) about picture $picture"
     //% picture.shadow=screen_image_picker
@@ -2927,7 +2938,7 @@ namespace ArcadeAI {
      * @param actions how many different things it can do, eg: 3
      * @param size bigger players can learn harder games but learn slower
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=100
     //% block="make AI player that sees $inputs numbers and has $actions actions || size $size"
     //% inputs.defl=4 actions.defl=3 inputs.min=1 inputs.max=256 actions.min=2 actions.max=32
@@ -2943,7 +2954,7 @@ namespace ArcadeAI {
      * It learns from the last turn at the same time.
      * Tip: keep each value roughly between -1 and 1, for example divide distances by the screen width.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=95
     //% block="AI player choose action seeing $state"
     //% state.shadow="lists_create_with" state.defl="math_number"
@@ -2966,7 +2977,7 @@ namespace ArcadeAI {
      * Reward the player for what just happened. Use positive numbers for good things
      * and negative numbers for bad things. Rewards between -1 and 1 work best.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=90
     //% block="AI player reward $amount"
     //% amount.defl=1
@@ -2980,7 +2991,7 @@ namespace ArcadeAI {
     /**
      * Tell the player the game (or round) is over, so it learns how it ended.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=85
     //% block="AI player game over"
     export function simplePlayerGameOver(): void {
@@ -3002,7 +3013,7 @@ namespace ArcadeAI {
      * How far ahead the player thinks. Short: it grabs rewards right away.
      * Long: it will accept a small loss now to win a big reward later.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=80
     //% block="AI player looks ahead $level"
     //% level.defl=ArcadeAI.LookAhead.Medium
@@ -3016,7 +3027,7 @@ namespace ArcadeAI {
      * It starts fully random and slowly trusts what it learned, until only 5% of moves are random.
      * @param decisions how many decisions to spend exploring, eg: 3000
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=75
     //% block="AI player explores for $decisions decisions"
     //% decisions.defl=3000 decisions.min=1
@@ -3028,7 +3039,7 @@ namespace ArcadeAI {
     /**
      * Turn off to show what the player has learned: no random moves, no more learning.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=70
     //% block="AI player keep learning $on"
     //% on.shadow="toggleOnOff" on.defl=true
@@ -3039,7 +3050,7 @@ namespace ArcadeAI {
     /**
      * Percent of moves that are random right now, from 100 down to 5.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=65
     //% block="AI player exploring (percent)"
     export function simplePlayerExploring(): number {
@@ -3049,7 +3060,7 @@ namespace ArcadeAI {
     /**
      * Total reward the player got in its last game.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=60
     //% block="AI player last game score"
     export function simplePlayerLastScore(): number {
@@ -3059,7 +3070,7 @@ namespace ArcadeAI {
     /**
      * Average reward over recent games. If this goes up, the player is learning.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=55
     //% block="AI player average game score"
     export function simplePlayerAverageScore(): number {
@@ -3069,7 +3080,7 @@ namespace ArcadeAI {
     /**
      * How many games the player has finished.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Simple player" weight=50
     //% block="AI player games played"
     export function simplePlayerGames(): number {
@@ -3081,7 +3092,7 @@ namespace ArcadeAI {
     /**
      * Save the brain or player so it remembers what it learned next time.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=60
     //% block="save what the AI learned"
     export function simpleSave(): void {
@@ -3093,7 +3104,7 @@ namespace ArcadeAI {
     /**
      * True if an AI was saved before.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=59
     //% block="AI has learned before"
     export function simpleHasSaved(): boolean {
@@ -3104,7 +3115,7 @@ namespace ArcadeAI {
      * Load the AI that was saved before. A loaded player starts with
      * little exploring, because it has already learned.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=58
     //% block="load what the AI learned"
     export function simpleLoad(): void {
@@ -3123,6 +3134,1036 @@ namespace ArcadeAI {
         }
         applySimpleSettings()
         simpleOk()
+    }
+
+    // ---- generated: everything one AI owns (see MANY AIS) ----
+    class AISlot {
+        name: string
+        hidden: Activation
+        outputMode: OutputMode
+        decay: number
+        normLimit: number
+        trainingOrder: number[]
+        cursor: number
+        epochLoss: number
+        epochs: number
+        stale: number
+        logit: number[]
+        logNorm: number
+        trueHits: number[]
+        actual: number[]
+        predicted: number[]
+        first: number[]
+        second: number[]
+        theta: number[]
+        best: number[]
+        grad: number[]
+        offset: number[]
+        scheduleSteps: number
+        warmSteps: number
+        scheduleStep: number
+        currentRate: number
+        targetNet: number[]
+        states: number[][]
+        future: number[][]
+        moves: number[]
+        rewards: number[]
+        terminals: boolean[]
+        writeAt: number
+        capacityD: number
+        syncPeriod: number
+        updatesD: number
+        gammaD: number
+        softTau: number
+        ownRate: boolean
+        ownBatch: boolean
+        ownDecay: boolean
+        ownNorm: boolean
+        ownClip: boolean
+        ownSchedule: boolean
+        ownAdaptive: boolean
+        ownTau: boolean
+        totalParameters: number
+        layers: number[]
+        learningRate: number
+        networkReady: boolean
+        batchSize: number
+        batchCount: number
+        lastLoss: number
+        optimizer: Optimizer
+        momentum: number
+        beta1: number
+        beta2: number
+        optimizerEpsilon: number
+        gradientClip: number
+        optimizerStepCount: number
+        lastGradientMagnitude: number
+        bestScore: number
+        bestModelReady: boolean
+        adaptiveEnabled: boolean
+        adaptiveMinRate: number
+        adaptiveMaxRate: number
+        adaptiveIncrease: number
+        adaptiveDecrease: number
+        adaptivePatience: number
+        adaptiveCooldown: number
+        adaptiveBadChecks: number
+        adaptiveCooldownLeft: number
+        adaptiveBestLoss: number
+        adaptiveLastStep: number
+        adaptiveImprovements: number
+        adaptiveRegressions: number
+        adaptiveRollbacks: number
+        activationBuffers: number[][]
+        deltaBuffers: number[][]
+        trainingInputs: number[][]
+        trainingTargets: number[][]
+        validationInputs: number[][]
+        validationTargets: number[][]
+        testInputs: number[][]
+        testTargets: number[][]
+        validationAccuracyPercent: number
+        testAccuracyPercent: number
+        validationLossValue: number
+        testLossValue: number
+        dirty: boolean
+        storageKey: string
+        replayInputs: number[][]
+        replayTargets: number[][]
+        replayCapacity: number
+        activeActions: number[]
+        qStates: string[]
+        qValues: number[][]
+        simpleOptimizer: Optimizer
+        simpleSpeed: LearningSpeed
+        simpleLookAhead: LookAhead
+        simplePlayer: boolean
+        simpleTaught: number
+        simplePracticing: boolean
+        playerState: number[]
+        playerAction: number
+        playerPendingReward: number
+        playerDecisions: number
+        playerExploreFor: number
+        playerLearning: boolean
+        playerGameScore: number
+        playerLastScore: number
+        playerAverage: number
+        playerGames: number
+        kidAi: Sprite
+        kidTarget: Sprite
+        kidChase: boolean
+        kidLastDist: number
+        kidSteps: number
+        easyInputs: number[][]
+        easyAnswers: number[]
+        easyPictures: boolean
+        easyBurstDone: boolean
+        lastSure: number
+        constructor(name: string) {
+            this.name = name
+        }
+    }
+
+    function captureState(s: AISlot): void {
+        s.hidden = hidden
+        s.outputMode = outputMode
+        s.decay = decay
+        s.normLimit = normLimit
+        s.trainingOrder = trainingOrder
+        s.cursor = cursor
+        s.epochLoss = epochLoss
+        s.epochs = epochs
+        s.stale = stale
+        s.logit = logit
+        s.logNorm = logNorm
+        s.trueHits = trueHits
+        s.actual = actual
+        s.predicted = predicted
+        s.first = first
+        s.second = second
+        s.theta = theta
+        s.best = best
+        s.grad = grad
+        s.offset = offset
+        s.scheduleSteps = scheduleSteps
+        s.warmSteps = warmSteps
+        s.scheduleStep = scheduleStep
+        s.currentRate = currentRate
+        s.targetNet = targetNet
+        s.states = states
+        s.future = future
+        s.moves = moves
+        s.rewards = rewards
+        s.terminals = terminals
+        s.writeAt = writeAt
+        s.capacityD = capacityD
+        s.syncPeriod = syncPeriod
+        s.updatesD = updatesD
+        s.gammaD = gammaD
+        s.softTau = softTau
+        s.ownRate = ownRate
+        s.ownBatch = ownBatch
+        s.ownDecay = ownDecay
+        s.ownNorm = ownNorm
+        s.ownClip = ownClip
+        s.ownSchedule = ownSchedule
+        s.ownAdaptive = ownAdaptive
+        s.ownTau = ownTau
+        s.totalParameters = totalParameters
+        s.layers = layers
+        s.learningRate = learningRate
+        s.networkReady = networkReady
+        s.batchSize = batchSize
+        s.batchCount = batchCount
+        s.lastLoss = lastLoss
+        s.optimizer = optimizer
+        s.momentum = momentum
+        s.beta1 = beta1
+        s.beta2 = beta2
+        s.optimizerEpsilon = optimizerEpsilon
+        s.gradientClip = gradientClip
+        s.optimizerStepCount = optimizerStepCount
+        s.lastGradientMagnitude = lastGradientMagnitude
+        s.bestScore = bestScore
+        s.bestModelReady = bestModelReady
+        s.adaptiveEnabled = adaptiveEnabled
+        s.adaptiveMinRate = adaptiveMinRate
+        s.adaptiveMaxRate = adaptiveMaxRate
+        s.adaptiveIncrease = adaptiveIncrease
+        s.adaptiveDecrease = adaptiveDecrease
+        s.adaptivePatience = adaptivePatience
+        s.adaptiveCooldown = adaptiveCooldown
+        s.adaptiveBadChecks = adaptiveBadChecks
+        s.adaptiveCooldownLeft = adaptiveCooldownLeft
+        s.adaptiveBestLoss = adaptiveBestLoss
+        s.adaptiveLastStep = adaptiveLastStep
+        s.adaptiveImprovements = adaptiveImprovements
+        s.adaptiveRegressions = adaptiveRegressions
+        s.adaptiveRollbacks = adaptiveRollbacks
+        s.activationBuffers = activationBuffers
+        s.deltaBuffers = deltaBuffers
+        s.trainingInputs = trainingInputs
+        s.trainingTargets = trainingTargets
+        s.validationInputs = validationInputs
+        s.validationTargets = validationTargets
+        s.testInputs = testInputs
+        s.testTargets = testTargets
+        s.validationAccuracyPercent = validationAccuracyPercent
+        s.testAccuracyPercent = testAccuracyPercent
+        s.validationLossValue = validationLossValue
+        s.testLossValue = testLossValue
+        s.dirty = dirty
+        s.storageKey = storageKey
+        s.replayInputs = replayInputs
+        s.replayTargets = replayTargets
+        s.replayCapacity = replayCapacity
+        s.activeActions = activeActions
+        s.qStates = qStates
+        s.qValues = qValues
+        s.simpleOptimizer = simpleOptimizer
+        s.simpleSpeed = simpleSpeed
+        s.simpleLookAhead = simpleLookAhead
+        s.simplePlayer = simplePlayer
+        s.simpleTaught = simpleTaught
+        s.simplePracticing = simplePracticing
+        s.playerState = playerState
+        s.playerAction = playerAction
+        s.playerPendingReward = playerPendingReward
+        s.playerDecisions = playerDecisions
+        s.playerExploreFor = playerExploreFor
+        s.playerLearning = playerLearning
+        s.playerGameScore = playerGameScore
+        s.playerLastScore = playerLastScore
+        s.playerAverage = playerAverage
+        s.playerGames = playerGames
+        s.kidAi = kidAi
+        s.kidTarget = kidTarget
+        s.kidChase = kidChase
+        s.kidLastDist = kidLastDist
+        s.kidSteps = kidSteps
+        s.easyInputs = easyInputs
+        s.easyAnswers = easyAnswers
+        s.easyPictures = easyPictures
+        s.easyBurstDone = easyBurstDone
+        s.lastSure = lastSure
+    }
+
+    function restoreState(s: AISlot): void {
+        hidden = s.hidden
+        outputMode = s.outputMode
+        decay = s.decay
+        normLimit = s.normLimit
+        trainingOrder = s.trainingOrder
+        cursor = s.cursor
+        epochLoss = s.epochLoss
+        epochs = s.epochs
+        stale = s.stale
+        logit = s.logit
+        logNorm = s.logNorm
+        trueHits = s.trueHits
+        actual = s.actual
+        predicted = s.predicted
+        first = s.first
+        second = s.second
+        theta = s.theta
+        best = s.best
+        grad = s.grad
+        offset = s.offset
+        scheduleSteps = s.scheduleSteps
+        warmSteps = s.warmSteps
+        scheduleStep = s.scheduleStep
+        currentRate = s.currentRate
+        targetNet = s.targetNet
+        states = s.states
+        future = s.future
+        moves = s.moves
+        rewards = s.rewards
+        terminals = s.terminals
+        writeAt = s.writeAt
+        capacityD = s.capacityD
+        syncPeriod = s.syncPeriod
+        updatesD = s.updatesD
+        gammaD = s.gammaD
+        softTau = s.softTau
+        ownRate = s.ownRate
+        ownBatch = s.ownBatch
+        ownDecay = s.ownDecay
+        ownNorm = s.ownNorm
+        ownClip = s.ownClip
+        ownSchedule = s.ownSchedule
+        ownAdaptive = s.ownAdaptive
+        ownTau = s.ownTau
+        totalParameters = s.totalParameters
+        layers = s.layers
+        learningRate = s.learningRate
+        networkReady = s.networkReady
+        batchSize = s.batchSize
+        batchCount = s.batchCount
+        lastLoss = s.lastLoss
+        optimizer = s.optimizer
+        momentum = s.momentum
+        beta1 = s.beta1
+        beta2 = s.beta2
+        optimizerEpsilon = s.optimizerEpsilon
+        gradientClip = s.gradientClip
+        optimizerStepCount = s.optimizerStepCount
+        lastGradientMagnitude = s.lastGradientMagnitude
+        bestScore = s.bestScore
+        bestModelReady = s.bestModelReady
+        adaptiveEnabled = s.adaptiveEnabled
+        adaptiveMinRate = s.adaptiveMinRate
+        adaptiveMaxRate = s.adaptiveMaxRate
+        adaptiveIncrease = s.adaptiveIncrease
+        adaptiveDecrease = s.adaptiveDecrease
+        adaptivePatience = s.adaptivePatience
+        adaptiveCooldown = s.adaptiveCooldown
+        adaptiveBadChecks = s.adaptiveBadChecks
+        adaptiveCooldownLeft = s.adaptiveCooldownLeft
+        adaptiveBestLoss = s.adaptiveBestLoss
+        adaptiveLastStep = s.adaptiveLastStep
+        adaptiveImprovements = s.adaptiveImprovements
+        adaptiveRegressions = s.adaptiveRegressions
+        adaptiveRollbacks = s.adaptiveRollbacks
+        activationBuffers = s.activationBuffers
+        deltaBuffers = s.deltaBuffers
+        trainingInputs = s.trainingInputs
+        trainingTargets = s.trainingTargets
+        validationInputs = s.validationInputs
+        validationTargets = s.validationTargets
+        testInputs = s.testInputs
+        testTargets = s.testTargets
+        validationAccuracyPercent = s.validationAccuracyPercent
+        testAccuracyPercent = s.testAccuracyPercent
+        validationLossValue = s.validationLossValue
+        testLossValue = s.testLossValue
+        dirty = s.dirty
+        storageKey = s.storageKey
+        replayInputs = s.replayInputs
+        replayTargets = s.replayTargets
+        replayCapacity = s.replayCapacity
+        activeActions = s.activeActions
+        qStates = s.qStates
+        qValues = s.qValues
+        simpleOptimizer = s.simpleOptimizer
+        simpleSpeed = s.simpleSpeed
+        simpleLookAhead = s.simpleLookAhead
+        simplePlayer = s.simplePlayer
+        simpleTaught = s.simpleTaught
+        simplePracticing = s.simplePracticing
+        playerState = s.playerState
+        playerAction = s.playerAction
+        playerPendingReward = s.playerPendingReward
+        playerDecisions = s.playerDecisions
+        playerExploreFor = s.playerExploreFor
+        playerLearning = s.playerLearning
+        playerGameScore = s.playerGameScore
+        playerLastScore = s.playerLastScore
+        playerAverage = s.playerAverage
+        playerGames = s.playerGames
+        kidAi = s.kidAi
+        kidTarget = s.kidTarget
+        kidChase = s.kidChase
+        kidLastDist = s.kidLastDist
+        kidSteps = s.kidSteps
+        easyInputs = s.easyInputs
+        easyAnswers = s.easyAnswers
+        easyPictures = s.easyPictures
+        easyBurstDone = s.easyBurstDone
+        lastSure = s.lastSure
+    }
+
+    // An AI with nothing learned: every value as it is when the game starts
+    function resetState(): void {
+        hidden = Activation.Sigmoid
+        outputMode = OutputMode.Sigmoid
+        decay = 0
+        normLimit = 0
+        trainingOrder = []
+        cursor = 0
+        epochLoss = 0
+        epochs = 0
+        stale = 0
+        logit = []
+        logNorm = 0
+        trueHits = []
+        actual = []
+        predicted = []
+        first = []
+        second = []
+        theta = []
+        best = []
+        grad = []
+        offset = []
+        scheduleSteps = 0
+        warmSteps = 0
+        scheduleStep = 0
+        currentRate = 0
+        targetNet = []
+        states = []
+        future = []
+        moves = []
+        rewards = []
+        terminals = []
+        writeAt = 0
+        capacityD = 0
+        syncPeriod = 0
+        updatesD = 0
+        gammaD = 0.99
+        softTau = 0
+        ownRate = false
+        ownBatch = false
+        ownDecay = false
+        ownNorm = false
+        ownClip = false
+        ownSchedule = false
+        ownAdaptive = false
+        ownTau = false
+        totalParameters = 0
+        layers = []
+        learningRate = 0.1
+        networkReady = false
+        batchSize = 8
+        batchCount = 0
+        lastLoss = 0
+        optimizer = Optimizer.Adam
+        momentum = 0.85
+        beta1 = 0.9
+        beta2 = 0.999
+        optimizerEpsilon = 0.000001
+        gradientClip = 1
+        optimizerStepCount = 0
+        lastGradientMagnitude = 0
+        bestScore = 999999999
+        bestModelReady = false
+        adaptiveEnabled = false
+        adaptiveMinRate = 0.00001
+        adaptiveMaxRate = 0.01
+        adaptiveIncrease = 1.04
+        adaptiveDecrease = 0.65
+        adaptivePatience = 3
+        adaptiveCooldown = 2
+        adaptiveBadChecks = 0
+        adaptiveCooldownLeft = 0
+        adaptiveBestLoss = 999999999
+        adaptiveLastStep = -1
+        adaptiveImprovements = 0
+        adaptiveRegressions = 0
+        adaptiveRollbacks = 0
+        activationBuffers = []
+        deltaBuffers = []
+        trainingInputs = []
+        trainingTargets = []
+        validationInputs = []
+        validationTargets = []
+        testInputs = []
+        testTargets = []
+        validationAccuracyPercent = 0
+        testAccuracyPercent = 0
+        validationLossValue = 0
+        testLossValue = 0
+        dirty = false
+        storageKey = "ArcadeAI.Network"
+        replayInputs = []
+        replayTargets = []
+        replayCapacity = 100
+        activeActions = []
+        qStates = []
+        qValues = []
+        simpleOptimizer = Optimizer.Adam
+        simpleSpeed = LearningSpeed.Normal
+        simpleLookAhead = LookAhead.Medium
+        simplePlayer = false
+        simpleTaught = 0
+        simplePracticing = false
+        playerState = []
+        playerAction = -1
+        playerPendingReward = 0
+        playerDecisions = 0
+        playerExploreFor = 3000
+        playerLearning = true
+        playerGameScore = 0
+        playerLastScore = 0
+        playerAverage = 0
+        playerGames = 0
+        kidAi = null
+        kidTarget = null
+        kidChase = true
+        kidLastDist = -1
+        kidSteps = 0
+        easyInputs = []
+        easyAnswers = []
+        easyPictures = false
+        easyBurstDone = false
+        lastSure = 0
+    }
+
+    // =====================================================================
+    // MANY AIS
+    // Every AI has its own brain, examples, settings and player. All the
+    // other blocks work on the AI in use; "use AI named" switches.
+    // =====================================================================
+
+    let slots: AISlot[] = []
+    let currentSlot: AISlot = null
+
+    function ensureSlots(): void {
+        if (currentSlot) return
+        currentSlot = new AISlot("main")
+        slots.push(currentSlot)
+    }
+
+    function findSlot(name: string): AISlot {
+        ensureSlots()
+        for (const s of slots) if (s.name == name) return s
+        return null
+    }
+
+    function switchTo(s: AISlot): void {
+        ensureSlots()
+        if (!s || s == currentSlot) return
+        captureState(currentSlot)
+        restoreState(s)
+        currentSlot = s
+        previousInput = ""
+    }
+
+    // Makes a new AI with nothing learned yet, and uses it
+    function newSlot(name: string): AISlot {
+        ensureSlots()
+        captureState(currentSlot)
+        resetState()
+        const s = new AISlot(name)
+        slots.push(s)
+        currentSlot = s
+        previousInput = ""
+        storageKey = ("ArcadeAI." + name).substr(0, 45)
+        captureState(s)
+        return s
+    }
+
+    // Runs f once for every AI, with that AI in use, then goes back
+    function eachAI(f: () => void): void {
+        ensureSlots()
+        const home = currentSlot
+        for (const s of slots) {
+            switchTo(s)
+            f()
+        }
+        switchTo(home)
+    }
+
+    /**
+     * Use the AI with this name; the blocks after this one teach, ask and
+     * train it. A new name makes a new AI. The first AI is called "main".
+     */
+    //% group="Many AIs" weight=100
+    //% block="use AI named $name"
+    //% name.defl="enemy"
+    export function useAI(name: string): void {
+        if (!name) { simpleFail("Give the AI a name."); return }
+        const s = findSlot(name)
+        if (s) switchTo(s)
+        else newSlot(name)
+        simpleOk()
+    }
+
+    /** The name of the AI in use. */
+    //% group="Many AIs" weight=99
+    //% block="name of AI in use"
+    export function aiName(): string {
+        ensureSlots()
+        return currentSlot.name
+    }
+
+    /** Forget an AI and everything it learned. "main" is made empty instead. */
+    //% group="Many AIs" weight=98
+    //% block="forget AI named $name"
+    //% name.defl="enemy"
+    export function forgetAI(name: string): void {
+        const s = findSlot(name)
+        if (!s) return
+        if (s.name == "main") {
+            const home = currentSlot
+            switchTo(s)
+            resetState()
+            captureState(s)
+            switchTo(home == s ? s : home)
+            if (home == s) restoreState(s)
+            return
+        }
+        if (s == currentSlot) switchTo(slots[0])
+        slots.removeElement(s)
+    }
+
+    /** How many AIs there are. */
+    //% group="Many AIs" weight=97
+    //% block="number of AIs"
+    export function aiCount(): number {
+        ensureSlots()
+        return slots.length
+    }
+
+    // =====================================================================
+    // TEAMS (ENSEMBLES)
+    // Several brains of different sizes. Each one learns from its own random
+    // sample of the examples (bagging), then they vote. A team makes fewer
+    // mistakes than one brain, and is more honest about how sure it is.
+    // =====================================================================
+
+    let nextTeam = 1
+
+    /** A team of brains that vote together. */
+    //% blockNamespace=ArcadeAI
+    export class AITeam {
+        _members: AISlot[]
+        _inputs: number[][]
+        _answers: number[]
+        _trained: boolean
+        _sure: number
+
+        constructor(size: number) {
+            this._members = []
+            this._inputs = []
+            this._answers = []
+            this._trained = false
+            this._sure = 0
+            const home = (ensureSlots(), currentSlot)
+            const id = nextTeam++
+            for (let i = 0; i < size; i++) this._members.push(newSlot("team" + id + "." + i))
+            switchTo(home)
+        }
+
+        /** Show the team an example: these numbers have this answer (0, 1, 2...). */
+        //% block="$this(team) learn $values is answer $answer"
+        //% values.shadow="lists_create_with" values.defl="math_number"
+        //% group="Teams and forests" weight=90
+        learn(values: number[], answer: number): void {
+            if (!values || !values.length) { simpleFail("Give the team at least one number."); return }
+            if (this._inputs.length && values.length != this._inputs[0].length) {
+                simpleFail("Always give the team the same amount of numbers.")
+                return
+            }
+            if (!wholeIn(answer, 0, 63)) { simpleFail("The answer must be a whole number from 0 to 63."); return }
+            for (const v of values) if (!finite(v)) { simpleFail("Every value must be a number."); return }
+            if (this._inputs.length >= MAX_EXAMPLES) { simpleFail("The team already knows " + MAX_EXAMPLES + " examples."); return }
+            this._inputs.push(cloneNumbers(values))
+            this._answers.push(answer)
+            this._trained = false
+        }
+
+        /** Show the team a picture and its answer. */
+        //% block="$this(team) learn picture $picture is answer $answer"
+        //% picture.shadow=screen_image_picker
+        //% group="Teams and forests" weight=89
+        learnPicture(picture: Image, answer: number): void {
+            const x = picture ? spriteFeatures(picture, PICTURE_GRID, 0, true) : []
+            if (!x.length) { simpleFail("The picture is empty."); return }
+            this.learn(x, answer)
+        }
+
+        /**
+         * Every brain in the team practices on its own random sample of the
+         * examples, then keeps practicing while the game runs.
+         */
+        //% block="$this(team) practice $rounds rounds"
+        //% rounds.defl=60
+        //% group="Teams and forests" weight=88
+        practice(rounds: number): void {
+            if (!this._inputs.length) { simpleFail("Teach the team some examples first."); return }
+            let most = 1
+            for (const a of this._answers) most = Math.max(most, a)
+            const n = this._inputs.length
+            const home = (ensureSlots(), currentSlot)
+            const sizes = [BrainSize.Small, BrainSize.Medium, BrainSize.Large]
+            for (let i = 0; i < this._members.length; i++) {
+                switchTo(this._members[i])
+                simpleMakeBrain(this._inputs[0].length, Math.max(2, most + 1), sizes[i % 3])
+                // bagging: n examples drawn at random, some twice, some not at all
+                for (let k = 0; k < n; k++) {
+                    const j = Math.floor(random01() * n)
+                    simpleTeach(this._inputs[j], this._answers[j])
+                }
+                simplePractice(Math.max(1, Math.min(1000, Math.floor(rounds))))
+                simpleKeepPracticing(true)
+            }
+            switchTo(home)
+            this._trained = true
+        }
+
+        /** The answer most of the team agrees on. */
+        //% block="$this(team) answer for $values"
+        //% values.shadow="lists_create_with" values.defl="math_number"
+        //% group="Teams and forests" weight=87
+        answer(values: number[]): number {
+            if (!this._inputs.length) { simpleFail("Teach the team first."); return -1 }
+            if (!this._trained) this.practice(40)
+            if (!values || values.length != this._inputs[0].length) {
+                simpleFail("The team needs exactly " + this._inputs[0].length + " numbers.")
+                return -1
+            }
+            const home = (ensureSlots(), currentSlot)
+            let votes: number[] = []
+            let count = 0
+            for (const m of this._members) {
+                switchTo(m)
+                if (!networkReady || inputCount() != values.length) continue
+                const p = predictNumbers(values)
+                for (let k = 0; k < p.length; k++) votes[k] = (votes[k] || 0) + p[k]
+                count++
+            }
+            switchTo(home)
+            if (!count) return -1
+            const best = label(votes)
+            this._sure = Math.round(votes[best] / count * 100)
+            return best
+        }
+
+        /** The answer for a picture. */
+        //% block="$this(team) answer for picture $picture"
+        //% picture.shadow=screen_image_picker
+        //% group="Teams and forests" weight=86
+        answerPicture(picture: Image): number {
+            const x = picture ? spriteFeatures(picture, PICTURE_GRID, 0, true) : []
+            if (!x.length) { simpleFail("The picture is empty."); return -1 }
+            return this.answer(x)
+        }
+
+        /** How much the team agreed on its last answer, from 0 to 100. */
+        //% block="how sure $this(team) was"
+        //% group="Teams and forests" weight=85
+        sure(): number {
+            return this._sure
+        }
+    }
+
+    /** A team of brains that learn separately and vote. 5 to 9 is a good size. */
+    //% block="new team of $size AIs"
+    //% blockSetVariable=team size.defl=5
+    //% group="Teams and forests" weight=100
+    export function newTeam(size: number): AITeam {
+        return new AITeam(Math.max(2, Math.min(25, Math.floor(size) || 5)))
+    }
+
+    // =====================================================================
+    // RANDOM FORESTS
+    // Many decision trees. Each tree asks yes/no questions about the numbers
+    // ("is number 2 more than 4.5?"), learned from its own random sample of
+    // the examples and only some of the numbers at each question. They vote.
+    // No training settings, and it can say how well it will do on new examples.
+    // =====================================================================
+
+    /** A random forest: many decision trees that vote. */
+    //% blockNamespace=ArcadeAI
+    export class AIForest {
+        _trees: number[][]      // per tree, 4 numbers per node: feature (-1 leaf), threshold or leaf value, left, right
+        _leaves: number[][]     // per tree: class counts of each leaf, one row after another
+        _inputs: number[][]
+        _answers: number[]
+        _size: number
+        _built: boolean
+        _classes: number
+        _classify: boolean
+        _oob: number
+        _sure: number
+
+        constructor(size: number) {
+            this._size = size
+            this._trees = []
+            this._leaves = []
+            this._inputs = []
+            this._answers = []
+            this._built = false
+            this._classes = 0
+            this._classify = true
+            this._oob = 0
+            this._sure = 0
+        }
+
+        /** Show the forest an example. The answer can be any number. */
+        //% block="$this(forest) learn $values is answer $answer"
+        //% values.shadow="lists_create_with" values.defl="math_number"
+        //% group="Teams and forests" weight=80
+        learn(values: number[], answer: number): void {
+            if (!values || !values.length) { simpleFail("Give the forest at least one number."); return }
+            if (this._inputs.length && values.length != this._inputs[0].length) {
+                simpleFail("Always give the forest the same amount of numbers.")
+                return
+            }
+            if (!finite(answer)) { simpleFail("The answer must be a number."); return }
+            for (const v of values) if (!finite(v)) { simpleFail("Every value must be a number."); return }
+            if (this._inputs.length >= MAX_EXAMPLES) { simpleFail("The forest already knows " + MAX_EXAMPLES + " examples."); return }
+            this._inputs.push(cloneNumbers(values))
+            this._answers.push(answer)
+            this._built = false
+        }
+
+        /** Show the forest a picture and its answer. */
+        //% block="$this(forest) learn picture $picture is answer $answer"
+        //% picture.shadow=screen_image_picker
+        //% group="Teams and forests" weight=79
+        learnPicture(picture: Image, answer: number): void {
+            const x = picture ? spriteFeatures(picture, PICTURE_GRID, 0, true) : []
+            if (!x.length) { simpleFail("The picture is empty."); return }
+            this.learn(x, answer)
+        }
+
+        /** Grows all the trees now (it also happens by itself at the first question). */
+        //% block="grow $this(forest)"
+        //% group="Teams and forests" weight=78
+        grow(): void {
+            const n = this._inputs.length
+            if (!n) { simpleFail("Teach the forest some examples first."); return }
+            // whole answers 0 to 63: answers are kinds (classes); otherwise numbers to guess
+            this._classify = true
+            this._classes = 1
+            for (const a of this._answers) {
+                if (a != Math.floor(a) || a < 0 || a > 63) this._classify = false
+                else this._classes = Math.max(this._classes, a + 1)
+            }
+            if (!this._classify) this._classes = 1
+            this._trees = []
+            this._leaves = []
+            const oobVotes: number[][] = []
+            const oobSum: number[] = []
+            const oobCount: number[] = []
+            for (let i = 0; i < n; i++) { oobVotes.push([]); oobSum.push(0); oobCount.push(0) }
+            for (let t = 0; t < this._size; t++) {
+                const inBag: boolean[] = []
+                const sample: number[] = []
+                for (let i = 0; i < n; i++) inBag.push(false)
+                for (let i = 0; i < n; i++) {
+                    const j = Math.floor(random01() * n)
+                    sample.push(j)
+                    inBag[j] = true
+                }
+                const nodes: number[] = []
+                const leaves: number[] = []
+                this._grow(sample, 0, nodes, leaves)
+                this._trees.push(nodes)
+                this._leaves.push(leaves)
+                // out of bag: examples this tree never saw are an honest test
+                for (let i = 0; i < n; i++) {
+                    if (inBag[i]) continue
+                    const at = this._leafOf(nodes, this._inputs[i])
+                    if (this._classify) {
+                        const row = nodes[at + 2]
+                        for (let k = 0; k < this._classes; k++) oobVotes[i][k] = (oobVotes[i][k] || 0) + leaves[row + k]
+                    } else oobSum[i] += nodes[at + 1]
+                    oobCount[i]++
+                }
+            }
+            let right = 0, seen = 0, error = 0
+            for (let i = 0; i < n; i++) {
+                if (!oobCount[i]) continue
+                seen++
+                if (this._classify) { if (label(oobVotes[i]) == this._answers[i]) right++ }
+                else { const d = oobSum[i] / oobCount[i] - this._answers[i]; error += d * d }
+            }
+            this._oob = !seen ? 0 : this._classify ? Math.round(right * 100 / seen) : Math.sqrt(error / seen)
+            this._built = true
+        }
+
+        // Grows one tree from these examples; returns where its node starts
+        _grow(idx: number[], depth: number, nodes: number[], leaves: number[]): number {
+            const at = nodes.length
+            nodes.push(-1); nodes.push(0); nodes.push(0); nodes.push(0)
+            const n = idx.length
+            const d = this._inputs[0].length
+            // is it already pure, too small or too deep?
+            let pure = true
+            for (const i of idx) if (this._answers[i] != this._answers[idx[0]]) { pure = false; break }
+            let split = -1, cut = 0, bestScore = 1e30
+            if (!pure && n >= 2 && depth < 24) {
+                const tries = Math.max(1, Math.round(this._classify ? Math.sqrt(d) : d / 3))
+                for (let t = 0; t < tries; t++) {
+                    const f = Math.floor(random01() * d)
+                    const order = idx.slice()
+                    order.sort((a, b) => this._inputs[a][f] - this._inputs[b][f])
+                    const r = this._scan(order, f)
+                    if (r[0] < bestScore) { bestScore = r[0]; split = f; cut = r[1] }
+                }
+            }
+            if (split < 0) {
+                // a leaf: the mean answer, and the count of each class
+                let sum = 0
+                for (const i of idx) sum += this._answers[i]
+                nodes[at + 1] = sum / n
+                nodes[at + 2] = leaves.length
+                for (let k = 0; k < this._classes; k++) leaves.push(0)
+                if (this._classify) for (const i of idx) leaves[nodes[at + 2] + this._answers[i]] += 1 / n
+                return at
+            }
+            const lo: number[] = [], hi: number[] = []
+            for (const i of idx) (this._inputs[i][split] <= cut ? lo : hi).push(i)
+            nodes[at] = split
+            nodes[at + 1] = cut
+            nodes[at + 2] = this._grow(lo, depth + 1, nodes, leaves)
+            nodes[at + 3] = this._grow(hi, depth + 1, nodes, leaves)
+            return at
+        }
+
+        // The best place to cut examples sorted by one number: [score, cut]
+        _scan(order: number[], f: number): number[] {
+            const n = order.length
+            let best = 1e30, cut = 0
+            if (this._classify) {
+                const left: number[] = [], right: number[] = []
+                for (let k = 0; k < this._classes; k++) { left.push(0); right.push(0) }
+                for (const i of order) right[this._answers[i]]++
+                let leftSq = 0, rightSq = 0
+                for (const c of right) rightSq += c * c
+                for (let p = 0; p < n - 1; p++) {
+                    const a = this._answers[order[p]]
+                    leftSq += 2 * left[a] + 1; left[a]++
+                    rightSq -= 2 * right[a] - 1; right[a]--
+                    const x = this._inputs[order[p]][f], y = this._inputs[order[p + 1]][f]
+                    if (x == y) continue
+                    const nl = p + 1, nr = n - nl
+                    // weighted Gini impurity (lower is better)
+                    const score = nl - leftSq / nl + nr - rightSq / nr
+                    if (score < best) { best = score; cut = (x + y) / 2 }
+                }
+            } else {
+                let total = 0, totalSq = 0
+                for (const i of order) { total += this._answers[i]; totalSq += this._answers[i] * this._answers[i] }
+                let ls = 0, lsq = 0
+                for (let p = 0; p < n - 1; p++) {
+                    const a = this._answers[order[p]]
+                    ls += a; lsq += a * a
+                    const x = this._inputs[order[p]][f], y = this._inputs[order[p + 1]][f]
+                    if (x == y) continue
+                    const nl = p + 1, nr = n - nl
+                    // squared error left and right (lower is better)
+                    const score = lsq - ls * ls / nl + (totalSq - lsq) - (total - ls) * (total - ls) / nr
+                    if (score < best) { best = score; cut = (x + y) / 2 }
+                }
+            }
+            return [best, cut]
+        }
+
+        _leafOf(nodes: number[], x: number[]): number {
+            let at = 0
+            while (nodes[at] >= 0) at = x[nodes[at]] <= nodes[at + 1] ? nodes[at + 2] : nodes[at + 3]
+            return at
+        }
+
+        _ready(values: number[]): boolean {
+            if (!this._inputs.length) { simpleFail("Teach the forest first."); return false }
+            if (!values || values.length != this._inputs[0].length) {
+                simpleFail("The forest needs exactly " + this._inputs[0].length + " numbers.")
+                return false
+            }
+            if (!this._built) this.grow()
+            return true
+        }
+
+        /** The answer most trees agree on. */
+        //% block="$this(forest) answer for $values"
+        //% values.shadow="lists_create_with" values.defl="math_number"
+        //% group="Teams and forests" weight=77
+        answer(values: number[]): number {
+            if (!this._ready(values)) return -1
+            if (!this._classify) return Math.round(this.guessNumber(values))
+            const votes: number[] = []
+            for (let k = 0; k < this._classes; k++) votes.push(0)
+            for (let t = 0; t < this._trees.length; t++) {
+                const at = this._leafOf(this._trees[t], values)
+                const row = this._trees[t][at + 2]
+                for (let k = 0; k < this._classes; k++) votes[k] += this._leaves[t][row + k]
+            }
+            const best = label(votes)
+            this._sure = Math.round(votes[best] / this._trees.length * 100)
+            return best
+        }
+
+        /** The answer for a picture. */
+        //% block="$this(forest) answer for picture $picture"
+        //% picture.shadow=screen_image_picker
+        //% group="Teams and forests" weight=76
+        answerPicture(picture: Image): number {
+            const x = picture ? spriteFeatures(picture, PICTURE_GRID, 0, true) : []
+            if (!x.length) { simpleFail("The picture is empty."); return -1 }
+            return this.answer(x)
+        }
+
+        /** A number the forest guesses, like a score or a distance (the average of its trees). */
+        //% block="$this(forest) number for $values"
+        //% values.shadow="lists_create_with" values.defl="math_number"
+        //% group="Teams and forests" weight=75
+        guessNumber(values: number[]): number {
+            if (!this._ready(values)) return 0
+            let sum = 0
+            for (const nodes of this._trees) sum += nodes[this._leafOf(nodes, values) + 1]
+            return sum / this._trees.length
+        }
+
+        /** How many trees agreed on the last answer, from 0 to 100. */
+        //% block="how sure $this(forest) was"
+        //% group="Teams and forests" weight=74
+        sure(): number {
+            return this._sure
+        }
+
+        /**
+         * How well it will do on new examples: percent right (for answers that
+         * are kinds), or the usual size of its mistakes (for numbers). Each
+         * tree is tested on the examples it never saw.
+         */
+        //% block="$this(forest) score on new examples"
+        //% group="Teams and forests" weight=73
+        score(): number {
+            if (!this._built && this._inputs.length) this.grow()
+            return this._oob
+        }
+    }
+
+    /** A random forest of decision trees. 25 to 100 trees is a good size. */
+    //% block="new forest of $trees trees"
+    //% blockSetVariable=forest trees.defl=50
+    //% group="Teams and forests" weight=81
+    export function newForest(trees: number): AIForest {
+        return new AIForest(Math.max(1, Math.min(500, Math.floor(trees) || 50)))
     }
 
     // =====================================================================
@@ -3195,7 +4236,7 @@ namespace ArcadeAI {
         simplePlayerExploreFor(1200)
         if (!kidRunning) {
             kidRunning = true
-            game.onUpdateInterval(100, kidStep)
+            game.onUpdateInterval(100, function () { eachAI(kidStep) })
         }
     }
 
@@ -3286,7 +4327,7 @@ namespace ArcadeAI {
             }
         }
         for (let v of x) if (!finite(v)) { simpleFail("Every value must be a number."); return }
-        if (easyInputs.length >= 2000) { simpleFail("The AI already knows 2000 examples. That is the most."); return }
+        if (easyInputs.length >= MAX_EXAMPLES) { simpleFail("The AI already knows " + MAX_EXAMPLES + " examples. That is the most."); return }
         easyPictures = pictures
         easyInputs.push(cloneNumbers(x))
         easyAnswers.push(answer)
@@ -3321,7 +4362,7 @@ namespace ArcadeAI {
      * Show the AI an example: these numbers have this answer.
      * Answers are numbers too, starting at 0 (for example 0 = run, 1 = attack).
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=100
     //% block="teach AI: $values is answer $answer"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -3331,7 +4372,7 @@ namespace ArcadeAI {
     }
 
     /** The answer the AI thinks fits these numbers. -1 if it has not been taught yet. */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=95
     //% block="AI answer for $values"
     //% values.shadow="lists_create_with" values.defl="math_number"
@@ -3340,7 +4381,7 @@ namespace ArcadeAI {
     }
 
     /** Show the AI a picture and its answer, starting at 0 (for example 0 = ghost, 1 = coin). */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=90
     //% block="teach AI: picture $picture is answer $answer"
     //% picture.shadow=screen_image_picker
@@ -3352,7 +4393,7 @@ namespace ArcadeAI {
     }
 
     /** The answer the AI thinks fits this picture. */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=85
     //% block="AI answer for picture $picture"
     //% picture.shadow=screen_image_picker
@@ -3364,7 +4405,7 @@ namespace ArcadeAI {
     }
 
     /** How sure the AI was about its last answer, from 0 to 100. */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=80
     //% block="how sure the AI was (0 to 100)"
     export function easySure(): number {
@@ -3375,7 +4416,7 @@ namespace ArcadeAI {
      * An AI that learns to play by itself. Give it what it sees as numbers,
      * and it picks a move: 0, 1, 2... Then tell it if that was good or bad.
      */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=75
     //% block="AI pick 1 of $moves moves seeing $values"
     //% moves.defl=3 values.shadow="lists_create_with" values.defl="math_number"
@@ -3388,7 +4429,7 @@ namespace ArcadeAI {
     }
 
     /** That move was good. The AI will do more of it. */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=70
     //% block="AI did good"
     export function easyGood(): void {
@@ -3396,7 +4437,7 @@ namespace ArcadeAI {
     }
 
     /** That move was bad. The AI will do less of it. */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=69
     //% block="AI did bad"
     export function easyBad(): void {
@@ -3404,7 +4445,7 @@ namespace ArcadeAI {
     }
 
     /** The round is over (won, lost or time up). The AI learns how it ended. */
-    //% advanced=true
+    //% blockHidden=true
     //% group="Easy AI" weight=68
     //% block="AI round over"
     export function easyRoundOver(): void {
@@ -3412,21 +4453,23 @@ namespace ArcadeAI {
     }
 
     // Background practice for brains: a few examples per frame keeps the game smooth.
+    // Every AI, not only the one in use.
     game.onUpdate(function () {
-        if (!simplePracticing || !networkReady || outputMode != OutputMode.Classification || !trainingInputs.length) return
-        if (trainSlice(4) && validationInputs.length) evaluateValidation()
+        eachAI(function () {
+            if (!simplePracticing || !networkReady || outputMode != OutputMode.Classification || !trainingInputs.length) return
+            if (trainSlice(4) && validationInputs.length) evaluateValidation()
+        })
     })
 
     game.onUpdateInterval(1000, function () {
-        if (!saveEnabled) return
-
-        if (saveMode == AutoSaveMode.EveryInterval) {
-            if (!dirty) return
-            elapsedSeconds++
-            if (elapsedSeconds >= saveInterval) {
-                elapsedSeconds = 0
-                autoSave()
-            }
+        if (!saveEnabled || saveMode != AutoSaveMode.EveryInterval) return
+        let waiting = false
+        eachAI(function () { if (dirty && networkReady) waiting = true })
+        if (!waiting) return
+        elapsedSeconds++
+        if (elapsedSeconds >= saveInterval) {
+            elapsedSeconds = 0
+            eachAI(function () { if (dirty && networkReady) autoSave() })
         }
     })
 }
