@@ -1,4 +1,4 @@
-// ArcadeAI 5.7.1 | Offline learning for MakeCode Arcade
+// ArcadeAI 5.7.2 | Offline learning for MakeCode Arcade
 // Many AIs at once ("use AI named"), teams of brains that vote (ensembles) and random forests.
 // Kids: the "Start here" group (short, plain words). Under "More": only the expert blocks.
 // The older "Easy AI" and "Simple" blocks are hidden from the toolbox but still work: you choose optimizer, speed, size and look-ahead;
@@ -3682,16 +3682,6 @@ namespace ArcadeAI {
         return s
     }
 
-    // Runs f once for every AI, with that AI in use, then goes back
-    function eachAI(f: () => void): void {
-        ensureSlots()
-        const home = currentSlot
-        for (const s of slots) {
-            switchTo(s)
-            f()
-        }
-        switchTo(home)
-    }
 
     /**
      * Use the AI with this name; the blocks after this one teach, ask and
@@ -3768,7 +3758,8 @@ namespace ArcadeAI {
             this._answers = []
             this._trained = false
             this._sure = 0
-            const home = (ensureSlots(), currentSlot)
+            ensureSlots()
+            const home = currentSlot
             const id = nextTeam++
             for (let i = 0; i < size; i++) this._members.push(newSlot("team" + id + "." + i))
             switchTo(home)
@@ -3814,7 +3805,8 @@ namespace ArcadeAI {
             let most = 1
             for (const a of this._answers) most = Math.max(most, a)
             const n = this._inputs.length
-            const home = (ensureSlots(), currentSlot)
+            ensureSlots()
+            const home = currentSlot
             const sizes = [BrainSize.Small, BrainSize.Medium, BrainSize.Large]
             for (let i = 0; i < this._members.length; i++) {
                 switchTo(this._members[i])
@@ -3842,7 +3834,8 @@ namespace ArcadeAI {
                 simpleFail("The team needs exactly " + this._inputs[0].length + " numbers.")
                 return -1
             }
-            const home = (ensureSlots(), currentSlot)
+            ensureSlots()
+            const home = currentSlot
             let votes: number[] = []
             let count = 0
             for (const m of this._members) {
@@ -4019,7 +4012,8 @@ namespace ArcadeAI {
                 for (let t = 0; t < tries; t++) {
                     const f = Math.floor(random01() * d)
                     const order = idx.slice()
-                    order.sort((a, b) => this._inputs[a][f] - this._inputs[b][f])
+                    const rows = this._inputs
+                    order.sort((a, b) => rows[a][f] - rows[b][f])
                     const r = this._scan(order, f)
                     if (r[0] < bestScore) { bestScore = r[0]; split = f; cut = r[1] }
                 }
@@ -4035,7 +4029,10 @@ namespace ArcadeAI {
                 return at
             }
             const lo: number[] = [], hi: number[] = []
-            for (const i of idx) (this._inputs[i][split] <= cut ? lo : hi).push(i)
+            for (const i of idx) {
+                if (this._inputs[i][split] <= cut) lo.push(i)
+                else hi.push(i)
+            }
             nodes[at] = split
             nodes[at + 1] = cut
             nodes[at + 2] = this._grow(lo, depth + 1, nodes, leaves)
@@ -4236,7 +4233,7 @@ namespace ArcadeAI {
         simplePlayerExploreFor(1200)
         if (!kidRunning) {
             kidRunning = true
-            game.onUpdateInterval(100, function () { eachAI(kidStep) })
+            game.onUpdateInterval(100, kidStepAll)
         }
     }
 
@@ -4266,6 +4263,17 @@ namespace ArcadeAI {
     //% block="AI load"
     export function kidLoad(): void {
         if (settings.exists(storageKey)) simpleLoad()
+    }
+
+    // Every AI that controls a sprite takes its step
+    function kidStepAll() {
+        ensureSlots()
+        const home = currentSlot
+        for (const s of slots) {
+            switchTo(s)
+            kidStep()
+        }
+        switchTo(home)
     }
 
     // Ten times a second: look, get rewarded for getting closer (or further), move
@@ -4454,22 +4462,39 @@ namespace ArcadeAI {
 
     // Background practice for brains: a few examples per frame keeps the game smooth.
     // Every AI, not only the one in use.
-    game.onUpdate(function () {
-        eachAI(function () {
-            if (!simplePracticing || !networkReady || outputMode != OutputMode.Classification || !trainingInputs.length) return
-            if (trainSlice(4) && validationInputs.length) evaluateValidation()
-        })
-    })
+    function practiceAll() {
+        ensureSlots()
+        const home = currentSlot
+        for (const s of slots) {
+            switchTo(s)
+            if (simplePracticing && networkReady && outputMode == OutputMode.Classification && trainingInputs.length > 0) {
+                if (trainSlice(4) && validationInputs.length > 0) evaluateValidation()
+            }
+        }
+        switchTo(home)
+    }
 
-    game.onUpdateInterval(1000, function () {
+    function autoSaveAll() {
         if (!saveEnabled || saveMode != AutoSaveMode.EveryInterval) return
+        ensureSlots()
+        const home = currentSlot
         let waiting = false
-        eachAI(function () { if (dirty && networkReady) waiting = true })
+        for (const s of slots) {
+            switchTo(s)
+            if (dirty && networkReady) waiting = true
+        }
+        switchTo(home)
         if (!waiting) return
         elapsedSeconds++
-        if (elapsedSeconds >= saveInterval) {
-            elapsedSeconds = 0
-            eachAI(function () { if (dirty && networkReady) autoSave() })
+        if (elapsedSeconds < saveInterval) return
+        elapsedSeconds = 0
+        for (const s of slots) {
+            switchTo(s)
+            if (dirty && networkReady) autoSave()
         }
-    })
+        switchTo(home)
+    }
+
+    game.onUpdate(practiceAll)
+    game.onUpdateInterval(1000, autoSaveAll)
 }
