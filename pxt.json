@@ -1,6 +1,6 @@
 {
   "name": "arcade-ai-toolkit",
-  "version": "5.6.1",
+  "version": "5.6.2",
   "description": "Machine learning for MakeCode Arcade: neural networks, 7 optimizers, picture recognition and reinforcement learning players, with simple and expert blocks",
   "dependencies": {
     "device": "*"
