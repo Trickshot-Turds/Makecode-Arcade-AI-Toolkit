@@ -1,4 +1,5 @@
-// ArcadeAI 5.8.0 | Offline learning for MakeCode Arcade
+// ArcadeAI 5.9.0 | Offline learning for MakeCode Arcade
+// 5.9: bigger networks (16384 wide, 64 layers, 4 million weights, 60000 examples), about 1.3x to 2x faster training, ReLU, train-for-time, brain size block.
 // Graphs: watch an AI learn on screen. Many AIs at once ("use AI named"), teams of brains that vote (ensembles) and random forests.
 // Kids: the "Start here" group (short, plain words). Under "More": only the expert blocks.
 // The older "Easy AI" and "Simple" blocks are hidden from the toolbox but still work: you choose optimizer, speed, size and look-ahead;
@@ -81,7 +82,9 @@ namespace ArcadeAI {
     export enum Activation {
         Sigmoid,
         Tanh,
-        LeakyReLU
+        LeakyReLU,
+        //% block="ReLU (fastest for big networks)"
+        ReLU
     }
     let hidden = Activation.Sigmoid
     let outputMode = OutputMode.Sigmoid
@@ -131,9 +134,9 @@ namespace ArcadeAI {
     // this fraction toward the online network after every update (smoother).
     let softTau = 0
 
-    const MAX_Q_STATES = 4000
+    const MAX_Q_STATES = 20000
     // the most examples one dataset, AI, team or forest keeps
-    const MAX_EXAMPLES = 10000
+    const MAX_EXAMPLES = 60000
 
     // When an expert block sets one of these by hand, the Simple blocks stop
     // changing it. "AI let simple blocks manage settings" hands control back.
@@ -166,7 +169,7 @@ namespace ArcadeAI {
     //% block="AI hidden activation $kind"
     export function setActivation(kind: Activation) {
         if (!networkReady) { fail("Create the network before choosing the activation"); return }
-        if (kind != Activation.Sigmoid && kind != Activation.Tanh && kind != Activation.LeakyReLU) { fail("Unknown activation"); return }
+        if (kind != Activation.Sigmoid && kind != Activation.Tanh && kind != Activation.LeakyReLU && kind != Activation.ReLU) { fail("Unknown activation"); return }
         if (hidden == kind) return
         flushBatch()
         clearTransitions()
@@ -240,15 +243,18 @@ namespace ArcadeAI {
         return digits > 0
     }
 
+    // 4 million: about 160 MB while training with Adam in the browser
+    const MAX_PARAMETERS = 4194304
+
     function countShape(shape: number[]): number {
-        if (shape.length < 2 || shape.length > 32) return 0
+        if (shape.length < 2 || shape.length > 64) return 0
         let count = 0
         for (let i = 0; i < shape.length; i++) {
             let n = shape[i]
-            if (n < 1 || n > 4096 || n != Math.floor(n)) return 0
+            if (n < 1 || n > 16384 || n != Math.floor(n)) return 0
             if (i > 0) count += n * (1 + shape[i - 1])
         }
-        return count <= 1048576 ? count : 0
+        return count <= MAX_PARAMETERS ? count : 0
     }
 
     export enum AutoSaveMode {
@@ -392,7 +398,7 @@ namespace ArcadeAI {
         let newLayers = parseValues(sizes)
         let count = countShape(newLayers)
         if (count == 0) {
-            fail("Use 2 to 32 integer widths from 1 to 4096, max 1048576 parameters")
+            fail("Use 2 to 64 integer widths from 1 to 16384, max " + MAX_PARAMETERS + " parameters")
             return
         }
         lastError = ""
@@ -756,9 +762,29 @@ namespace ArcadeAI {
         restartProgress()
     }
 
+    // Indexes of the nonzero values going into each layer. forward() lists them
+    // once per layer and every neuron then skips the zeros (picture inputs and
+    // ReLU layers are mostly zeros); calculateGradients() reuses the same list.
+    let nzIndex: number[][] = []
+    let nzCount: number[] = []
+    let nzOwner: number[][] = null
+
+    function prepareSparse() {
+        nzOwner = activationBuffers
+        nzIndex = []
+        nzCount = []
+        for (let l = 0; l < layers.length - 1; l++) {
+            nzIndex.push(zeros(layers[l]))
+            nzCount.push(-1)
+        }
+    }
+
     // Flat rows are [bias, w0, w1, ...]. Offsets are shared by all passes.
+    // Inner loops are unrolled by four: in the simulator every loop turn costs
+    // about as much as the multiply-add itself.
     function forward(input: number[], classOnly: boolean, frozen: boolean): number[][] {
         activationBuffers[0] = input
+        if (nzOwner != activationBuffers || nzIndex.length != layers.length - 1) prepareSparse()
         let finalLayer = layers.length - 1
         let params = frozen ? targetNet : theta
         for (let l = 1; l <= finalLayer; l++) {
@@ -766,33 +792,88 @@ namespace ArcadeAI {
             let out = activationBuffers[l]
             let pos = offset[l]
             let width = prev.length
-            let classification = l == finalLayer && outputMode == OutputMode.Classification
-            let soft = classification && out.length > 1
-            for (let n = 0; n < out.length; n++) {
-                let z = params[pos]
-                pos++
-                for (let j = 0; j < width; j++) z += params[pos + j] * prev[j]
-                pos += width
-                // A monotonic output transform does not change class rank.
-                if (classOnly && l == finalLayer) {
-                    out[n] = z
-                    continue
-                }
-                if (classification) logit[n] = z
-                if (soft || (l == finalLayer && outputMode == OutputMode.Linear)) out[n] = z
-                else if (l == finalLayer || hidden == Activation.Sigmoid) out[n] = 1/(1+Math.exp(z < -20 ? 20 : (z > 20 ? -20 : -z)))
-                else if (hidden == Activation.Tanh) out[n] = 2/(1+Math.exp(z < -10 ? 20 : (z > 10 ? -20 : -2*z))) - 1
-                else out[n] = z >= 0 ? z : 0.01*z
+            let count = out.length
+            let stride = width + 1
+            let list = nzIndex[l-1]
+            let used = 0
+            let sparse = width >= 24 && count >= 4
+            if (sparse) {
+                for (let j = 0; j < width; j++) if (prev[j] != 0) { list[used] = j; used++ }
             }
-            if (soft && !classOnly) {
-                let peak = out[label(out)]
-                let total = 0
-                for (let j = 0; j < out.length; j++) {
-                    out[j] = Math.exp(out[j] - peak)
-                    total += out[j]
+            if (sparse && used * 4 < width * 3) {
+                nzCount[l-1] = used
+                let used4 = used - 3
+                for (let n = 0; n < count; n++) {
+                    let z = params[pos]
+                    let row = pos + 1
+                    let i = 0
+                    while (i < used4) {
+                        let a = list[i], b = list[i+1], c = list[i+2], d = list[i+3]
+                        z += params[row+a]*prev[a] + params[row+b]*prev[b] + params[row+c]*prev[c] + params[row+d]*prev[d]
+                        i += 4
+                    }
+                    while (i < used) {
+                        let a = list[i]
+                        z += params[row+a]*prev[a]
+                        i++
+                    }
+                    out[n] = z
+                    pos += stride
                 }
-                logNorm = peak + Math.log(total)
-                for (let j = 0; j < out.length; j++) out[j] /= total
+            } else {
+                nzCount[l-1] = -1
+                let width4 = width - 3
+                for (let n = 0; n < count; n++) {
+                    let z = params[pos]
+                    let row = pos + 1
+                    let j = 0
+                    while (j < width4) {
+                        z += params[row+j]*prev[j] + params[row+j+1]*prev[j+1] + params[row+j+2]*prev[j+2] + params[row+j+3]*prev[j+3]
+                        j += 4
+                    }
+                    while (j < width) {
+                        z += params[row+j]*prev[j]
+                        j++
+                    }
+                    out[n] = z
+                    pos += stride
+                }
+            }
+            if (l == finalLayer) {
+                // A monotonic output transform does not change class rank.
+                if (classOnly || outputMode == OutputMode.Linear) continue
+                if (outputMode == OutputMode.Classification) {
+                    for (let n = 0; n < count; n++) logit[n] = out[n]
+                    if (count > 1) {
+                        let peak = out[label(out)]
+                        let total = 0
+                        for (let j = 0; j < count; j++) {
+                            out[j] = Math.exp(out[j] - peak)
+                            total += out[j]
+                        }
+                        logNorm = peak + Math.log(total)
+                        for (let j = 0; j < count; j++) out[j] /= total
+                        continue
+                    }
+                }
+                for (let n = 0; n < count; n++) {
+                    let z = out[n]
+                    out[n] = 1/(1+Math.exp(z < -20 ? 20 : (z > 20 ? -20 : -z)))
+                }
+            } else if (hidden == Activation.ReLU) {
+                for (let n = 0; n < count; n++) if (out[n] < 0) out[n] = 0
+            } else if (hidden == Activation.LeakyReLU) {
+                for (let n = 0; n < count; n++) if (out[n] < 0) out[n] *= 0.01
+            } else if (hidden == Activation.Tanh) {
+                for (let n = 0; n < count; n++) {
+                    let z = out[n]
+                    out[n] = 2/(1+Math.exp(z < -10 ? 20 : (z > 10 ? -20 : -2*z))) - 1
+                }
+            } else {
+                for (let n = 0; n < count; n++) {
+                    let z = out[n]
+                    out[n] = 1/(1+Math.exp(z < -20 ? 20 : (z > 20 ? -20 : -z)))
+                }
             }
         }
         return activationBuffers
@@ -812,7 +893,7 @@ namespace ArcadeAI {
     //% background.defl=0 width.defl=5 height.defl=5
     export function imageMask(picture: Image, width: number, height: number, background: number): number[] {
         if (!picture || width < 1 || height < 1 || width != Math.floor(width) ||
-            height != Math.floor(height) || width*height > 4096 || background != Math.floor(background) || background < 0 || background > 15) {
+            height != Math.floor(height) || width*height > 16384 || background != Math.floor(background) || background < 0 || background > 15) {
             fail("Invalid image mask size or background")
             return []
         }
@@ -939,23 +1020,105 @@ namespace ArcadeAI {
             let back = deltaBuffers[l-1]
             let prev = acts[l-1]
             let width = prev.length
+            let stride = width + 1
             let k = offset[l]
-            if (l > 1) for (let i = 0; i < width; i++) back[i] = 0
-            for (let j = 0; j < delta.length; j++) {
+            let count = delta.length
+            let width4 = width - 3
+            if (l == 1) {
+                // first layer: no error to send back, and zero inputs give zero gradients
+                let used = nzCount[0]
+                let list = nzIndex.length ? nzIndex[0] : null
+                let used4 = used - 3
+                for (let j = 0; j < count; j++) {
+                    let d = delta[j]
+                    sums[k] += d
+                    let row = k + 1
+                    k += stride
+                    if (d == 0) continue
+                    if (used >= 0) {
+                        let i = 0
+                        while (i < used4) {
+                            let a = list[i], b = list[i+1], c = list[i+2], e = list[i+3]
+                            sums[row+a] += d*prev[a]
+                            sums[row+b] += d*prev[b]
+                            sums[row+c] += d*prev[c]
+                            sums[row+e] += d*prev[e]
+                            i += 4
+                        }
+                        while (i < used) {
+                            let a = list[i]
+                            sums[row+a] += d*prev[a]
+                            i++
+                        }
+                    } else {
+                        let i = 0
+                        while (i < width4) {
+                            sums[row+i] += d*prev[i]
+                            sums[row+i+1] += d*prev[i+1]
+                            sums[row+i+2] += d*prev[i+2]
+                            sums[row+i+3] += d*prev[i+3]
+                            i += 4
+                        }
+                        while (i < width) {
+                            sums[row+i] += d*prev[i]
+                            i++
+                        }
+                    }
+                }
+                continue
+            }
+            for (let i = 0; i < width; i++) back[i] = 0
+            let used = nzCount[l-1]
+            if (hidden == Activation.ReLU && used >= 0) {
+                // ReLU: a unit that gave 0 has no gradient and passes no error back,
+                // so only the units that fired are touched
+                let list = nzIndex[l-1]
+                for (let j = 0; j < count; j++) {
+                    let d = delta[j]
+                    sums[k] += d
+                    let row = k + 1
+                    k += stride
+                    if (d == 0) continue
+                    for (let i = 0; i < used; i++) {
+                        let a = list[i]
+                        sums[row+a] += d*prev[a]
+                        back[a] += d*params[row+a]
+                    }
+                }
+                continue
+            }
+            for (let j = 0; j < count; j++) {
                 let d = delta[j]
                 sums[k] += d
-                k++
-                for (let i = 0; i < width; i++) {
-                    sums[k] += d * prev[i]
-                    if (l > 1) back[i] += d * params[k]
-                    k++
+                let row = k + 1
+                k += stride
+                if (d == 0) continue
+                let i = 0
+                while (i < width4) {
+                    sums[row+i] += d*prev[i]
+                    back[i] += d*params[row+i]
+                    sums[row+i+1] += d*prev[i+1]
+                    back[i+1] += d*params[row+i+1]
+                    sums[row+i+2] += d*prev[i+2]
+                    back[i+2] += d*params[row+i+2]
+                    sums[row+i+3] += d*prev[i+3]
+                    back[i+3] += d*params[row+i+3]
+                    i += 4
+                }
+                while (i < width) {
+                    sums[row+i] += d*prev[i]
+                    back[i] += d*params[row+i]
+                    i++
                 }
             }
-            if (l > 1) for (let i = 0; i < width; i++) {
-                let v = prev[i]
-                if (hidden == Activation.Sigmoid) back[i] *= v * (1 - v)
-                else if (hidden == Activation.Tanh) back[i] *= 1 - v*v
-                else if (v < 0) back[i] *= 0.01
+            if (hidden == Activation.Sigmoid) {
+                for (let i = 0; i < width; i++) { let v = prev[i]; back[i] *= v * (1 - v) }
+            } else if (hidden == Activation.Tanh) {
+                for (let i = 0; i < width; i++) { let v = prev[i]; back[i] *= 1 - v*v }
+            } else if (hidden == Activation.ReLU) {
+                for (let i = 0; i < width; i++) if (prev[i] <= 0) back[i] = 0
+            } else {
+                for (let i = 0; i < width; i++) if (prev[i] < 0) back[i] *= 0.01
             }
         }
         return loss
@@ -1017,43 +1180,74 @@ namespace ArcadeAI {
         let decoupled = optimizer == Optimizer.AdamW || lion
         if (decoupled) shrinkWeights(step)
         let l2 = !decoupled && decay > 0
-        let layer = 1
-        let rowStart = offset.length > 1 ? offset[1] : 0
-        let rowLength = layers.length > 1 ? layers[0] + 1 : 1
-        let layerEnd = layers.length > 1 ? layers[1] * rowLength : 0
-        for (let k = 0; k < params.length; k++) {
-            if (k >= layerEnd && layer < layers.length - 1) {
-                layer++
-                rowStart = offset[layer]
-                rowLength = layers[layer - 1] + 1
-                layerEnd = rowStart + layers[layer] * rowLength
-            }
-            let g = sums[k] * scale
-            sums[k] = 0
-            // Biases sit at the start of each row and are not decayed.
-            if (l2 && (k - rowStart) % rowLength != 0) g -= decay * params[k]
-            if (clip > 0) {
-                if (g > clip) g = clip
-                else if (g < -clip) g = -clip
-            }
-            squared += g*g
-            let direction = g
-            if (adam || rms) {
-                v[k] = b2*v[k] + (1-b2)*g*g
-                if (adam) {
-                    m[k] = b1*m[k] + (1-b1)*g
-                    direction = m[k]*inv1
+        // Pass 1: average, weight decay (not on biases), clip; the gradient stays in sums.
+        let wd = l2 ? decay : 0
+        for (let l = 1; l < layers.length; l++) {
+            let width = layers[l-1]
+            let k = offset[l]
+            for (let n = 0; n < layers[l]; n++) {
+                let end = k + width + 1
+                let bias = k
+                while (k < end) {
+                    let g = sums[k] * scale
+                    if (wd > 0 && k != bias) g -= wd * params[k]
+                    if (g > clip) { if (clip > 0) g = clip }
+                    else if (g < -clip && clip > 0) g = -clip
+                    sums[k] = g
+                    squared += g*g
+                    k++
                 }
-                direction /= Math.sqrt(v[k]*inv2) + optimizerEpsilon
-            } else if (lion) {
-                let sign = b1*m[k]+(1-b1)*g
-                direction = sign > 0 ? 1 : (sign < 0 ? -1 : 0)
-                m[k] = b2*m[k]+(1-b2)*g
-            } else if (mom) {
-                m[k] = momentum*m[k] + g
-                direction = optimizer == Optimizer.Nesterov ? g+momentum*m[k] : m[k]
             }
-            params[k] += step*direction
+        }
+        // Pass 2: one tight loop for the chosen optimizer.
+        let total = params.length
+        if (adam) {
+            let c1 = 1 - b1, c2 = 1 - b2, eps = optimizerEpsilon
+            let s1 = step * inv1
+            for (let k = 0; k < total; k++) {
+                let g = sums[k]
+                sums[k] = 0
+                let vk = b2*v[k] + c2*g*g
+                v[k] = vk
+                let mk = b1*m[k] + c1*g
+                m[k] = mk
+                params[k] += s1*mk / (Math.sqrt(vk*inv2) + eps)
+            }
+        } else if (rms) {
+            let c2 = 1 - b2, eps = optimizerEpsilon
+            for (let k = 0; k < total; k++) {
+                let g = sums[k]
+                sums[k] = 0
+                let vk = b2*v[k] + c2*g*g
+                v[k] = vk
+                params[k] += step*g / (Math.sqrt(vk) + eps)
+            }
+        } else if (lion) {
+            let c1 = 1 - b1, c2 = 1 - b2
+            for (let k = 0; k < total; k++) {
+                let g = sums[k]
+                sums[k] = 0
+                let mk = m[k]
+                let sign = b1*mk + c1*g
+                if (sign > 0) params[k] += step
+                else if (sign < 0) params[k] -= step
+                m[k] = b2*mk + c2*g
+            }
+        } else if (mom) {
+            let nesterov = optimizer == Optimizer.Nesterov
+            let mu = momentum
+            for (let k = 0; k < total; k++) {
+                let g = sums[k]
+                sums[k] = 0
+                let mk = mu*m[k] + g
+                m[k] = mk
+                params[k] += step*(nesterov ? g + mu*mk : mk)
+            }
+        } else {
+            for (let k = 0; k < total; k++) {
+                params[k] += step*sums[k]
+                sums[k] = 0
+            }
         }
         lastGradientMagnitude = Math.sqrt(squared / totalParameters)
         batchCount = 0
@@ -1109,7 +1303,7 @@ namespace ArcadeAI {
         if (!simpleApplying) ownBatch = true
         if (!finite(size)) { fail("Invalid training setting"); return }
         flushBatch()
-        batchSize = Math.max(1, Math.min(64, Math.floor(size)))
+        batchSize = Math.max(1, Math.min(256, Math.floor(size)))
     }
 
     //% advanced=true
@@ -1168,11 +1362,10 @@ namespace ArcadeAI {
             fail("Invalid image or size")
             return ""
         }
-        targetWidth = Math.max(1, Math.min(32, Math.floor(targetWidth)))
-        targetHeight = Math.max(1, Math.min(32, Math.floor(targetHeight)))
+        targetWidth = Math.max(1, Math.min(64, Math.floor(targetWidth)))
+        targetHeight = Math.max(1, Math.min(64, Math.floor(targetHeight)))
         // Note: pixel values are palette indexes divided by 15, not brightness.
         // For shapes, "AI foreground pixels" or "AI sprite features" work better.
-        targetHeight = Math.max(1, Math.min(32, targetHeight))
 
         for (let y = 0; y < targetHeight; y++) {
             for (let x = 0; x < targetWidth; x++) {
@@ -1332,6 +1525,37 @@ namespace ArcadeAI {
         cursor = 0
         epochs++
         return true
+    }
+
+    /**
+     * Trains for about this many milliseconds, then stops so the game keeps running.
+     * Put it in "on game update" to learn in the background at full speed.
+     */
+    //% advanced=true
+    //% group="Datasets"
+    //% block="AI train for $ms ms | epoch complete"
+    //% ms.min=1 ms.max=1000 ms.defl=10
+    export function trainFor(ms: number): boolean {
+        if (!networkReady || !trainingInputs.length) return fail("Add training examples first")
+        if (!finite(ms) || ms <= 0) return fail("Invalid time")
+        const stopAt = control.millis() + ms
+        let done = false
+        do {
+            done = trainSlice(1)
+        } while (!done && control.millis() < stopAt)
+        return done
+    }
+
+    let practiceMs = 8
+
+    /** How many milliseconds of each frame "keep practicing" may use (all AIs together). */
+    //% advanced=true
+    //% group="Datasets"
+    //% block="AI practice time per frame $ms ms"
+    //% ms.min=1 ms.max=100 ms.defl=8
+    export function setPracticeTime(ms: number): void {
+        if (!finite(ms) || ms < 1) { fail("Invalid time"); return }
+        practiceMs = Math.min(1000, ms)
     }
 
     //% advanced=true
@@ -1752,7 +1976,7 @@ namespace ArcadeAI {
     //% group="Storage"
     //% block="AI export model text compact $compact"
     export function exportModel(compact: boolean): string {
-        let b = encode(compact, 32000)
+        let b = encode(compact, 262144)
         if (!b) return ""
         return b.toHex()
     }
@@ -1761,7 +1985,7 @@ namespace ArcadeAI {
     //% group="Storage"
     //% block="AI import model text $text"
     export function importModel(text: string): boolean {
-        if (!text || text.length < 20 || text.length > 64000 || text.length%2)
+        if (!text || text.length < 20 || text.length > 524288 || text.length%2)
             return fail("Invalid model text length")
         for (let i = 0; i < text.length; i++) {
             let n = text.charCodeAt(i)
@@ -1772,14 +1996,14 @@ namespace ArcadeAI {
     }
 
     function decode(b: Buffer): boolean {
-        if (!b || b.length < 10 || b.length > 32000) return fail("No usable saved model")
+        if (!b || b.length < 10 || b.length > 262144) return fail("No usable saved model")
         let shape: number[] = []
         let values: number[] = []
         let mode = OutputMode.Sigmoid
         let act = Activation.Sigmoid
         if (b[0] == 65 && b[1] == 73 && (b[2] == 51 || b[2] == 52)) {
             let old = b[2] == 51
-            if (b[3] > (old ? 1 : 2) || b[4] < 2 || b[4] > 32 || (old ? b[5]!=1 : b[5]>5) ||
+            if (b[3] > (old ? 1 : 2) || b[4] < 2 || b[4] > 64 || (old ? b[5]!=1 : b[5]>7) ||
                 b.length < 8+2*b[4] || checksum(b) != b.getNumber(NumberFormat.UInt16LE,b.length-2))
                 return fail("Damaged model")
             let packed = !old && (b[5]&1)!=0
@@ -2116,7 +2340,7 @@ namespace ArcadeAI {
     //% block="AI sprite feature count grid $side include colors $colors"
     //% side.defl=8
     export function spriteFeatureCount(side: number, colors: boolean): number {
-        if (!finite(side) || side < 2 || side > 32 || side != Math.floor(side)) return 0
+        if (!finite(side) || side < 2 || side > 64 || side != Math.floor(side)) return 0
         return 3 * side * side + (colors ? 16 : 0)
     }
 
@@ -2167,7 +2391,7 @@ namespace ArcadeAI {
     //% group="Deep RL"
     //% block="AI enable Double DQN capacity $capacity discount $discount sync steps $period"
     export function enableDQN(capacity: number,discount: number,period: number): boolean {
-        if (!networkReady || outputCount()<2 || capacity<1 || capacity>50000 || capacity!=Math.floor(capacity) ||
+        if (!networkReady || outputCount()<2 || capacity<1 || capacity>200000 || capacity!=Math.floor(capacity) ||
             !finite(discount) || discount<0 || discount>1 || !finite(period) || period<1 || period!=Math.floor(period))
             return fail("Check model, actions, capacity, discount and sync period")
         flushBatch()
@@ -2384,7 +2608,9 @@ namespace ArcadeAI {
         //% block="large"
         Large,
         //% block="huge (too big to save)"
-        Huge
+        Huge,
+        //% block="giant (slow to learn, too big to save)"
+        Giant
     }
 
     export enum LookAhead {
@@ -2405,6 +2631,7 @@ namespace ArcadeAI {
     let showProblems = true
     let lastShown = ""
     const PICTURE_GRID = 6
+    const SHARP_GRID = 12
 
     // Player (reinforcement learning) state.
     let playerState: number[] = []
@@ -2521,10 +2748,14 @@ namespace ArcadeAI {
         let first = Math.max(least, Math.min(32, 2 * wide))
         if (size == BrainSize.Small) first = Math.max(least, Math.min(16, 2 * wide))
         else if (size == BrainSize.Large) first = Math.max(least * 2, Math.min(64, 4 * wide))
-        // huge: three wide layers and no limit from the save space
+        // huge and giant: wide layers and no limit from the save space
         if (size == BrainSize.Huge) {
-            first = Math.max(64, Math.min(256, 8 * wide))
+            first = Math.max(64, Math.min(512, 8 * wide))
             return inputs + "," + first + "," + first + "," + Math.idiv(first, 2) + "," + outputs
+        }
+        if (size == BrainSize.Giant) {
+            first = Math.max(128, Math.min(1024, 16 * wide))
+            return inputs + "," + first + "," + first + "," + Math.idiv(first, 2) + "," + Math.idiv(first, 4) + "," + outputs
         }
         let two = size == BrainSize.Large
         let second = 0
@@ -2550,8 +2781,8 @@ namespace ArcadeAI {
     }
 
     function startPlayerMemory(): boolean {
-        // Up to 10000 memories for small inputs, fewer for big ones
-        let capacity = Math.max(500, Math.min(10000, Math.floor(400000 / (2 * inputCount() + 4))))
+        // Up to 50000 memories for small inputs, fewer for big ones
+        let capacity = Math.max(1000, Math.min(50000, Math.floor(2000000 / (2 * inputCount() + 4))))
         if (!enableDQN(capacity, lookAheadValue(), 200)) return false
         if (!ownTau) softTau = 0.01
         return true
@@ -2563,7 +2794,10 @@ namespace ArcadeAI {
         simpleTaught = 0
         resetPlayer()
         simpleApplying = true
-        let built = deepClassifier(simpleShape(inputs, outputs, size, player)) && (!player || startPlayerMemory())
+        let built = deepClassifier(simpleShape(inputs, outputs, size, player))
+        // huge and giant brains use ReLU: most of their units are 0 at a time, which makes them about twice as fast
+        if (built && size >= BrainSize.Huge) setActivation(Activation.ReLU)
+        built = built && (!player || startPlayerMemory())
         simpleApplying = false
         if (!built) {
             simpleFail("Could not make the AI. Try a smaller size or fewer inputs.")
@@ -2699,10 +2933,10 @@ namespace ArcadeAI {
     //% blockHidden=true
     //% group="Simple brain" weight=100
     //% block="make AI brain with $inputs inputs and $choices choices || size $size"
-    //% inputs.defl=2 choices.defl=2 inputs.min=1 inputs.max=1024 choices.min=2 choices.max=64
+    //% inputs.defl=2 choices.defl=2 inputs.min=1 inputs.max=4096 choices.min=2 choices.max=64
     //% size.defl=ArcadeAI.BrainSize.Medium
     export function simpleMakeBrain(inputs: number, choices: number, size: BrainSize = BrainSize.Medium): void {
-        if (!wholeIn(inputs, 1, 1024)) { simpleFail("Inputs must be a whole number from 1 to 1024."); return }
+        if (!wholeIn(inputs, 1, 4096)) { simpleFail("Inputs must be a whole number from 1 to 4096."); return }
         if (!wholeIn(choices, 2, 64)) { simpleFail("Choices must be a whole number from 2 to 64. For yes/no, use 2."); return }
         simpleBuild(inputs, choices, size, false)
     }
@@ -2867,7 +3101,7 @@ namespace ArcadeAI {
 
     function pictureReady(): boolean {
         if (!brainReady()) return false
-        if (inputCount() != spriteFeatureCount(PICTURE_GRID, true)) {
+        if (inputCount() != spriteFeatureCount(PICTURE_GRID, true) && inputCount() != spriteFeatureCount(SHARP_GRID, true)) {
             simpleFail("This brain is for numbers. Use 'make AI brain that tells apart pictures' first.")
             return false
         }
@@ -2876,7 +3110,7 @@ namespace ArcadeAI {
 
     function pictureInputs(picture: Image): number[] {
         if (!picture) { simpleFail("No picture was given."); return [] }
-        let x = spriteFeatures(picture, PICTURE_GRID, 0, true)
+        let x = spriteFeatures(picture, inputCount() == spriteFeatureCount(SHARP_GRID, true) ? SHARP_GRID : PICTURE_GRID, 0, true)
         if (!x.length) simpleFail("The picture is empty. Draw something in it first.")
         return x
     }
@@ -2893,7 +3127,8 @@ namespace ArcadeAI {
     //% size.defl=ArcadeAI.BrainSize.Medium
     export function simpleMakePictureBrain(kinds: number, size: BrainSize = BrainSize.Medium): void {
         if (!wholeIn(kinds, 2, 16)) { simpleFail("Kinds must be a whole number from 2 to 16."); return }
-        simpleBuild(spriteFeatureCount(PICTURE_GRID, true), kinds, size, false)
+        // huge and giant brains look at the picture in more detail (12x12 instead of 6x6)
+        simpleBuild(spriteFeatureCount(size >= BrainSize.Huge ? SHARP_GRID : PICTURE_GRID, true), kinds, size, false)
     }
 
     /**
@@ -3280,6 +3515,7 @@ namespace ArcadeAI {
         kidLastDist: number
         kidSteps: number
         easyInputs: number[][]
+        easyPics: Image[]
         easyAnswers: number[]
         easyPictures: boolean
         easyBurstDone: boolean
@@ -3407,6 +3643,7 @@ namespace ArcadeAI {
         s.kidLastDist = kidLastDist
         s.kidSteps = kidSteps
         s.easyInputs = easyInputs
+        s.easyPics = easyPics
         s.easyAnswers = easyAnswers
         s.easyPictures = easyPictures
         s.easyBurstDone = easyBurstDone
@@ -3531,6 +3768,7 @@ namespace ArcadeAI {
         kidLastDist = s.kidLastDist
         kidSteps = s.kidSteps
         easyInputs = s.easyInputs
+        easyPics = s.easyPics
         easyAnswers = s.easyAnswers
         easyPictures = s.easyPictures
         easyBurstDone = s.easyBurstDone
@@ -3656,6 +3894,7 @@ namespace ArcadeAI {
         kidLastDist = -1
         kidSteps = 0
         easyInputs = []
+        easyPics = []
         easyAnswers = []
         easyPictures = false
         easyBurstDone = false
@@ -3831,10 +4070,11 @@ namespace ArcadeAI {
             const n = this._inputs.length
             ensureSlots()
             const home = currentSlot
-            const sizes = [BrainSize.Small, BrainSize.Medium, BrainSize.Large]
+            // three sizes around the chosen brain size, so the members make different mistakes
+            const middle = Math.max(1, Math.min(2, brainSizeChoice))
             for (let i = 0; i < this._members.length; i++) {
                 switchTo(this._members[i])
-                simpleMakeBrain(this._inputs[0].length, Math.max(2, most + 1), sizes[i % 3])
+                simpleMakeBrain(this._inputs[0].length, Math.max(2, most + 1), middle - 1 + i % 3)
                 // bagging: n examples drawn at random, some twice, some not at all
                 for (let k = 0; k < n; k++) {
                     const j = Math.floor(random01() * n)
@@ -3899,7 +4139,7 @@ namespace ArcadeAI {
     //% blockSetVariable=team size.defl=5
     //% group="Teams and forests" weight=100
     export function newTeam(size: number): AITeam {
-        return new AITeam(Math.max(2, Math.min(25, Math.floor(size) || 5)))
+        return new AITeam(Math.max(2, Math.min(50, Math.floor(size) || 5)))
     }
 
     // =====================================================================
@@ -4031,7 +4271,7 @@ namespace ArcadeAI {
             let pure = true
             for (const i of idx) if (this._answers[i] != this._answers[idx[0]]) { pure = false; break }
             let split = -1, cut = 0, bestScore = 1e30
-            if (!pure && n >= 2 && depth < 24) {
+            if (!pure && n >= 2 && depth < 32) {
                 const tries = Math.max(1, Math.round(this._classify ? Math.sqrt(d) : d / 3))
                 for (let t = 0; t < tries; t++) {
                     const f = Math.floor(random01() * d)
@@ -4184,7 +4424,7 @@ namespace ArcadeAI {
     //% blockSetVariable=forest trees.defl=50
     //% group="Teams and forests" weight=81
     export function newForest(trees: number): AIForest {
-        return new AIForest(Math.max(1, Math.min(500, Math.floor(trees) || 50)))
+        return new AIForest(Math.max(1, Math.min(1000, Math.floor(trees) || 50)))
     }
 
     // =====================================================================
@@ -4383,6 +4623,21 @@ namespace ArcadeAI {
         return answer
     }
 
+    /**
+     * How big the AI's brain is. Bigger brains learn harder things, but slower.
+     * Huge and giant brains are too big to save. Use it before teaching, or it starts over with all it was taught.
+     */
+    //% group="Start here" weight=67
+    //% block="AI brain size $size"
+    //% size.defl=ArcadeAI.BrainSize.Medium
+    export function kidBrainSize(size: BrainSize): void {
+        if (!wholeIn(size, 0, 4)) { simpleFail("Unknown brain size."); return }
+        if (size == brainSizeChoice) return
+        brainSizeChoice = size
+        // rebuild the brain the easy blocks already made, keeping every example
+        if (easyInputs.length) easyRebuild()
+    }
+
     /** Show the AI an example. */
     //% group="Start here" weight=100
     //% block="AI learn $values is $answer"
@@ -4433,7 +4688,7 @@ namespace ArcadeAI {
         ai.setStayInScreen(true)
         // catching and escaping are about the next few steps: a short look-ahead learns them fastest
         simplePlayerLookAhead(LookAhead.Short)
-        simpleMakePlayer(4, 5)
+        simpleMakePlayer(4, 5, brainSizeChoice)
         simplePlayerExploreFor(1200)
         if (!kidRunning) {
             kidRunning = true
@@ -4511,7 +4766,10 @@ namespace ArcadeAI {
     // =====================================================================
 
     let easyInputs: number[][] = []
+    // the pictures themselves, so a new brain size can look at them in more or less detail
+    let easyPics: Image[] = []
     let easyAnswers: number[] = []
+    let brainSizeChoice = BrainSize.Medium
     let easyPictures = false
     let easyBurstDone = false
     let lastSure = 0
@@ -4520,15 +4778,23 @@ namespace ArcadeAI {
     function easyRebuild(): void {
         let most = 1
         for (let a of easyAnswers) most = Math.max(most, a)
-        if (easyPictures) simpleMakePictureBrain(Math.max(2, most + 1))
-        else simpleMakeBrain(easyInputs[0].length, Math.max(2, most + 1))
+        if (easyPictures && easyPics.length == easyInputs.length && easyInputs[0].length != spriteFeatureCount(easyGrid(), true)) {
+            for (let i = 0; i < easyPics.length; i++) easyInputs[i] = spriteFeatures(easyPics[i], easyGrid(), 0, true)
+        }
+        if (easyPictures) simpleMakePictureBrain(Math.max(2, most + 1), brainSizeChoice)
+        else simpleMakeBrain(easyInputs[0].length, Math.max(2, most + 1), brainSizeChoice)
         if (!networkReady) return
         for (let i = 0; i < easyInputs.length; i++) simpleTeach(easyInputs[i], easyAnswers[i])
         simpleKeepPracticing(true)
         easyBurstDone = false
     }
 
-    function easyLearn(x: number[], answer: number, pictures: boolean): void {
+    // huge and giant brains look at pictures in more detail
+    function easyGrid(): number {
+        return brainSizeChoice >= BrainSize.Huge ? SHARP_GRID : PICTURE_GRID
+    }
+
+    function easyLearn(x: number[], answer: number, pictures: boolean, pic: Image = null): void {
         let highest = pictures ? 15 : 63
         if (!wholeIn(answer, 0, highest)) { simpleFail("The answer must be a whole number from 0 to " + highest + "."); return }
         if (easyInputs.length) {
@@ -4542,6 +4808,7 @@ namespace ArcadeAI {
         if (easyInputs.length >= MAX_EXAMPLES) { simpleFail("The AI already knows " + MAX_EXAMPLES + " examples. That is the most."); return }
         easyPictures = pictures
         easyInputs.push(cloneNumbers(x))
+        if (pictures) easyPics.push(pic)
         easyAnswers.push(answer)
         let fits = networkReady && outputMode == OutputMode.Classification && inputCount() == x.length && answer < outputCount()
         if (fits) {
@@ -4558,9 +4825,13 @@ namespace ArcadeAI {
         }
         if (!inputsOk(x, "")) return -1
         // the first question after teaching: a quick practice, so it already knows something
+        // (at most 40 rounds or about 1.5 seconds, so a giant brain does not freeze the game)
         if (!easyBurstDone && trainingInputs.length) {
             easyBurstDone = true
-            simplePractice(40)
+            simpleBatch()
+            const stopAt = control.millis() + 1500
+            let rounds = 0
+            while (rounds < 40 && control.millis() < stopAt) if (trainSlice(1)) rounds++
             simplePracticing = true
         }
         let out = predictNumbers(x)
@@ -4599,9 +4870,9 @@ namespace ArcadeAI {
     //% picture.shadow=screen_image_picker
     export function easyTeachPicture(picture: Image, answer: number): void {
         if (!picture) { simpleFail("No picture was given."); return }
-        let x = spriteFeatures(picture, PICTURE_GRID, 0, true)
+        let x = spriteFeatures(picture, easyGrid(), 0, true)
         if (!x.length) { simpleFail("The picture is empty. Draw something in it first."); return }
-        easyLearn(x, answer, true)
+        easyLearn(x, answer, true, picture.clone())
     }
 
     /** The answer the AI thinks fits this picture. */
@@ -4611,7 +4882,7 @@ namespace ArcadeAI {
     //% picture.shadow=screen_image_picker
     export function easyAskPicture(picture: Image): number {
         if (!picture) { simpleFail("No picture was given."); return -1 }
-        let x = spriteFeatures(picture, PICTURE_GRID, 0, true)
+        let x = spriteFeatures(picture, networkReady && inputCount() == spriteFeatureCount(SHARP_GRID, true) ? SHARP_GRID : PICTURE_GRID, 0, true)
         if (!x.length) { simpleFail("The picture is empty."); return -1 }
         return easyAnswer(x)
     }
@@ -4636,7 +4907,7 @@ namespace ArcadeAI {
         if (!wholeIn(moves, 2, 32)) { simpleFail("The number of moves must be a whole number from 2 to 32."); return -1 }
         if (!values || !values.length) { simpleFail("Give the AI at least one number about what it sees."); return -1 }
         if (!networkReady || outputMode != OutputMode.Linear || !capacityD || inputCount() != values.length || outputCount() != moves)
-            simpleMakePlayer(values.length, moves)
+            simpleMakePlayer(values.length, moves, brainSizeChoice)
         return simplePlayerChoose(values)
     }
 
@@ -4672,10 +4943,22 @@ namespace ArcadeAI {
         for (const s of slots) {
             switchTo(s)
             if (simplePracticing && networkReady && outputMode == OutputMode.Classification && trainingInputs.length > 0) {
-                if (trainSlice(4) && validationInputs.length > 0) evaluateValidation()
+                // a share of the time each frame, so small brains learn fast and big ones never freeze the game
+                const stopAt = control.millis() + Math.max(1, practiceMs / practicingCount())
+                let done = false
+                do {
+                    done = trainSlice(1)
+                } while (!done && control.millis() < stopAt)
+                if (done && validationInputs.length > 0) evaluateValidation()
             }
         }
         switchTo(home)
+    }
+
+    function practicingCount(): number {
+        let n = 0
+        for (const s of slots) if (s.simplePracticing) n++
+        return Math.max(1, n)
     }
 
     function autoSaveAll() {
