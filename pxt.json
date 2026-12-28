@@ -1,16 +1,16 @@
 {
-  "name": "arcade-ai-toolkit",
-  "version": "5.8.0",
-  "description": "Machine learning for MakeCode Arcade: neural networks, many AIs at once, teams (ensembles), random forests, picture recognition and players that learn to play",
-  "dependencies": {
-    "device": "*"
-  },
-  "files": [
-    "main.ts",
-    "README.md"
-  ],
-  "supportedTargets": [
-    "arcade"
-  ],
-  "preferredEditor": "tsprj"
+    "name": "arcade-ai-toolkit",
+    "version": "5.9.0",
+    "description": "Machine learning for MakeCode Arcade: neural networks, many AIs at once, teams (ensembles), random forests, picture recognition and players that learn to play",
+    "dependencies": {
+        "device": "*"
+    },
+    "files": [
+        "main.ts",
+        "README.md"
+    ],
+    "supportedTargets": [
+        "arcade"
+    ],
+    "preferredEditor": "tsprj"
 }
