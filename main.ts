@@ -1,4 +1,5 @@
-// ArcadeAI 5.9.0 | Offline learning for MakeCode Arcade
+// ArcadeAI 5.10.0 | Offline learning for MakeCode Arcade
+// 5.10: "skip easy examples" (faster training), Adam and AdamW update in one pass.
 // 5.9: bigger networks (16384 wide, 64 layers, 4 million weights, 60000 examples), about 1.3x to 2x faster training, ReLU, train-for-time, brain size block.
 // Graphs: watch an AI learn on screen. Many AIs at once ("use AI named"), teams of brains that vote (ensembles) and random forests.
 // Kids: the "Start here" group (short, plain words). Under "More": only the expert blocks.
@@ -1013,6 +1014,21 @@ namespace ArcadeAI {
             }
             error[j] = outputMode == OutputMode.Classification ? d : 2*d*v*(1-v)/out.length
         }
+        // an example the AI already answers right with confidence teaches almost nothing:
+        // with "skip easy examples" on, no backward pass for it (only while training epochs)
+        if (skipEasyLimit > 0 && inEpoch && action < 0) {
+            let worst = 0
+            for (let j = 0; j < out.length; j++) {
+                let e = expected[j] - out[j]
+                if (e < 0) e = -e
+                if (e > worst) worst = e
+            }
+            if (worst < skipEasyLimit) {
+                skippedEasy = true
+                easySkipped++
+                return loss
+            }
+        }
         let sums = grad
         let params = theta
         for (let l = last; l >= 1; l--) {
@@ -1178,10 +1194,44 @@ namespace ArcadeAI {
         // classic L2: decay * weight is added to the gradient before the
         // optimizer sees it, which is what makes Adam and AdamW differ.
         let decoupled = optimizer == Optimizer.AdamW || lion
-        if (decoupled) shrinkWeights(step)
         let l2 = !decoupled && decay > 0
-        // Pass 1: average, weight decay (not on biases), clip; the gradient stays in sums.
         let wd = l2 ? decay : 0
+        if (adam && normLimit <= 0) {
+            // Adam and AdamW in one pass: shrink (AdamW), average, decay, clip and update
+            // each weight right away (the same maths in the same order as two passes)
+            let shrink = decoupled && decay > 0 ? 1 - step*decay : 1
+            let c1 = 1 - b1, c2 = 1 - b2, eps = optimizerEpsilon
+            let s1 = step * inv1
+            for (let l = 1; l < layers.length; l++) {
+                let width = layers[l-1]
+                let k = offset[l]
+                for (let n = 0; n < layers[l]; n++) {
+                    let end = k + width + 1
+                    let bias = k
+                    while (k < end) {
+                        let p = params[k]
+                        if (k != bias && shrink != 1) p *= shrink
+                        let g = sums[k] * scale
+                        if (wd > 0 && k != bias) g -= wd * p
+                        if (g > clip) { if (clip > 0) g = clip }
+                        else if (g < -clip && clip > 0) g = -clip
+                        squared += g*g
+                        sums[k] = 0
+                        let vk = b2*v[k] + c2*g*g
+                        v[k] = vk
+                        let mk = b1*m[k] + c1*g
+                        m[k] = mk
+                        params[k] = p + s1*mk / (Math.sqrt(vk*inv2) + eps)
+                        k++
+                    }
+                }
+            }
+            lastGradientMagnitude = Math.sqrt(squared / totalParameters)
+            batchCount = 0
+            return
+        }
+        if (decoupled) shrinkWeights(step)
+        // Pass 1: average, weight decay (not on biases), clip; the gradient stays in sums.
         for (let l = 1; l < layers.length; l++) {
             let width = layers[l-1]
             let k = offset[l]
@@ -1488,6 +1538,31 @@ namespace ArcadeAI {
         return lastLoss
     }
 
+    let skipEasyLimit = 0       // 0: off
+    let inEpoch = false
+    let skippedEasy = false
+    let easySkipped = 0
+
+    /**
+     * Faster training: examples the AI already gets right with confidence (every output
+     * within 0.05 of the answer) skip the slow backward pass. Later epochs get much faster.
+     */
+    //% advanced=true
+    //% group="Training"
+    //% block="AI skip easy examples $on"
+    //% on.shadow=toggleOnOff on.defl=true
+    export function setSkipEasy(on: boolean): void {
+        skipEasyLimit = on ? 0.05 : 0
+    }
+
+    /** How many examples "skip easy examples" has skipped so far. */
+    //% advanced=true
+    //% group="Training"
+    //% block="AI easy examples skipped"
+    export function easyExamplesSkipped(): number {
+        return easySkipped
+    }
+
     // Processes at most one epoch. Small slices let the game run between calls.
     //% advanced=true
     //% group="Datasets"
@@ -1512,12 +1587,15 @@ namespace ArcadeAI {
             epochLoss = 0
         }
         let end = Math.min(size, cursor + Math.floor(examples))
+        inEpoch = true
         while (cursor < end) {
             let idx = trainingOrder[cursor++]
             epochLoss += calculateGradients(trainingInputs[idx], trainingTargets[idx], -1)
+            if (skippedEasy) { skippedEasy = false; continue }
             batchCount++
             if (batchCount >= batchSize) flushBatch()
         }
+        inEpoch = false
         lastLoss = epochLoss / cursor
         lastError = ""
         if (cursor < size) return false

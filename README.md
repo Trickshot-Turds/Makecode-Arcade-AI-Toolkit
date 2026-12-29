@@ -139,6 +139,19 @@ a team is usually the most accurate.
 
 ---
 
+## Faster training (5.10)
+
+- **AI skip easy examples** (under **More → Training**): examples the AI already answers right with
+  confidence (every output within 0.05 of the answer) skip the slow backward pass. In 3D Shape School
+  the AI trained in about 25% less time with the same accuracy (4 runs each: 95% with it, 94% without),
+  and every epoch gets faster as more examples become easy. It is off by default, because it changes
+  the training a little. **AI easy examples skipped** tells you how many it skipped.
+- **Adam and AdamW** now update every weight in one pass instead of two (the same numbers as before).
+
+What I measured but didn't change: in the simulator every array access costs about as much as the
+maths, so a dense layer can't get much cheaper than it is. The big speed-ups come from zeros:
+use **ReLU** for big networks, and inputs that are often 0 (pictures, on/off values).
+
 ## Bigger and faster (5.9)
 
 The same results as 5.8, just faster: tested with every optimizer, activation and output mode,
